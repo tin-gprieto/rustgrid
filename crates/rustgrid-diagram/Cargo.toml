@@ -9,4 +9,5 @@ authors.workspace = true
 
 [dependencies]
 rustgrid-core.workspace = true
+quick-xml.workspace = true
 thiserror.workspace = true
