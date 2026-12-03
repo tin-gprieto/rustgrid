@@ -57,6 +57,10 @@ impl AppView {
             Some(DialogKind::NewKey)
         } else if self.key_ttl_dialog.is_some() {
             Some(DialogKind::KeyTtl)
+        } else if self.diagram_name_dialog.is_some() {
+            Some(DialogKind::DiagramName)
+        } else if self.diagram_export_dialog.is_some() {
+            Some(DialogKind::DiagramExport)
         } else if self.error_dialog.is_some() {
             Some(DialogKind::Error)
         } else if self.delete_confirm.is_some() {
@@ -88,6 +92,8 @@ impl AppView {
             Some(DialogKind::ExportChoice) => self.open_export_choice_dialog(window, cx),
             Some(DialogKind::NewKey) => self.open_new_key_dialog(window, cx),
             Some(DialogKind::KeyTtl) => self.open_key_ttl_dialog(window, cx),
+            Some(DialogKind::DiagramName) => self.open_diagram_name_dialog(window, cx),
+            Some(DialogKind::DiagramExport) => self.open_diagram_export_dialog(window, cx),
             None => {}
         }
     }
@@ -500,6 +506,7 @@ impl AppView {
         self.queries.iter().any(|tab| tab.is_dirty())
             || self.designs.iter().any(|design| design.read(cx).dirty)
             || self.notebooks.iter().any(|tab| tab.dirty)
+            || self.diagrams.iter().any(|tab| tab.is_unsaved(cx))
             || self.grids.iter().any(|grid| {
                 let grid = grid.read(cx);
                 !grid.state.edits.is_empty() || !grid.inserts.is_empty()
@@ -557,6 +564,7 @@ impl AppView {
             PendingAction::CloseQuery { index } => self.close_query_now(index, cx),
             PendingAction::CloseDesign { index } => self.close_design_now(index, cx),
             PendingAction::CloseNotebook { id } => self.close_notebook(id, cx),
+            PendingAction::CloseDiagram { id } => self.close_diagram(id, cx),
             PendingAction::CloseAllTabs => self.close_all_tabs_now(cx),
             PendingAction::CloseOtherTabs { keep } => self.close_other_tabs_now(keep, cx),
             PendingAction::CloseRightTabs { keep } => self.close_tabs_to_right_now(keep, cx),

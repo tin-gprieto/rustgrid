@@ -9,7 +9,7 @@
 //! indicator costs nothing per mouse move. A Jupyter notebook (`.ipynb`) is the other: it opens
 //! in a notebook tab (`notebook.rs::open_notebook_path`). A `.sql` script is copied into the
 //! Queries list's current scope (`query_import.rs`), or opened in an unsaved query tab when there
-//! is no scope to file it in.
+//! is no scope to file it in. A `.graphml` opens in a diagram tab (`diagram.rs::open_diagram_path`).
 
 use std::path::{Path, PathBuf};
 
@@ -33,6 +33,7 @@ enum DroppedFile {
     SqliteDatabase(PathBuf),
     Notebook(PathBuf),
     SqlScript(PathBuf),
+    Diagram(PathBuf),
 }
 
 /// Whether `path` is named like an SQL script.
@@ -47,6 +48,13 @@ pub(super) fn has_notebook_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("ipynb"))
+}
+
+/// Whether `path` is named like a GraphML diagram.
+fn has_diagram_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("graphml"))
 }
 
 /// Whether `path` carries one of SQLite's conventional extensions. The header is authoritative for
@@ -71,6 +79,9 @@ fn classify_dropped_file(path: &Path) -> Option<DroppedFile> {
     }
     if has_sql_extension(path) && path.is_file() {
         return Some(DroppedFile::SqlScript(path.to_path_buf()));
+    }
+    if has_diagram_extension(path) && path.is_file() {
+        return Some(DroppedFile::Diagram(path.to_path_buf()));
     }
     if is_sqlite_file(path) || has_sqlite_extension(path) {
         return Some(DroppedFile::SqliteDatabase(path.to_path_buf()));
@@ -180,6 +191,7 @@ impl AppView {
                 DroppedFile::SqliteDatabase(path) => self.open_sqlite_file(path, cx),
                 DroppedFile::Notebook(path) => self.open_notebook_path(path, cx),
                 DroppedFile::SqlScript(path) => scripts.push(path),
+                DroppedFile::Diagram(path) => self.open_diagram_path(path, cx),
             }
         }
         if scripts.is_empty() {
@@ -543,6 +555,28 @@ mod tests {
         ));
         // A folder named like a notebook is not one.
         let folder = dir.join("folder.ipynb");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(classify_dropped_file(&folder).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_dropped_graphml_opens_as_a_diagram() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustgrid-diagram-drop-{}",
+            crate::form::now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["x.graphml", "Shop.GRAPHML"] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"<graphml/>").unwrap();
+            assert_eq!(
+                classify_dropped_file(&file),
+                Some(DroppedFile::Diagram(file))
+            );
+        }
+        // A folder named like a diagram is not one.
+        let folder = dir.join("folder.graphml");
         std::fs::create_dir_all(&folder).unwrap();
         assert!(classify_dropped_file(&folder).is_none());
         std::fs::remove_dir_all(&dir).ok();

@@ -298,6 +298,9 @@ impl AppView {
                     },
                     cx.listener(|this, _event, _window, cx| {
                         this.design_menu_open = !this.design_menu_open;
+                        if this.design_menu_open {
+                            this.prune_recent_diagrams();
+                        }
                         this.connect_menu_open = false;
                         this.theme_menu_open = false;
                         cx.notify();

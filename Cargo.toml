@@ -134,6 +134,9 @@ calamine = { version = "0.36", default-features = false, features = ["dates"] }
 encoding_rs = "0.8"
 dtparse = "2"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+# Diagram PNG export. The same resvg 0.46 (and so usvg / tiny-skia) gpui-fast already renders SVG
+# icons with, with the features it declares, so no second copy enters the tree.
+resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 # Connection import/export. RustGrid's own `.rgc` and DBX's plain export are JSON (serde_json);
 # Navicat's `.ncx` is XML with the password stored as AES-128-CBC (the same scheme DBX reads).
 # `aes`/`cbc`/`hex`/`quick-xml` were already in the lock file as transitive dependencies, so this

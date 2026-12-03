@@ -13,6 +13,7 @@ use rustgrid_diagram::{
     Rect as DRect, RouteOptions, Routes, Size as DSize,
 };
 
+use super::diagram::DiagramFileAction;
 use super::*;
 
 /// The zoom range (10%–400%).
@@ -526,6 +527,13 @@ pub(super) struct DiagramView {
     autoscrolling: bool,
     /// The dirty state the app last saw, so it is told only when it flips.
     last_dirty: bool,
+    /// Restored from a session's unsaved text: unsaved until the next save, whatever the (new,
+    /// clean) history says.
+    restored_unsaved: bool,
+    /// Bumped by every model change, so the session notices edits without hashing the diagram.
+    revision: u64,
+    /// What reading the file skipped, shown in a dismissable banner above the canvas.
+    banner: Vec<String>,
 }
 
 impl DiagramView {
@@ -557,6 +565,9 @@ impl DiagramView {
             space_down: false,
             autoscrolling: false,
             last_dirty: false,
+            restored_unsaved: false,
+            revision: 0,
+            banner: Vec::new(),
         };
         view.reroute(cx);
         view
@@ -567,7 +578,78 @@ impl DiagramView {
     }
 
     pub(super) fn is_dirty(&self) -> bool {
-        self.history.is_dirty()
+        self.history.is_dirty() || self.restored_unsaved
+    }
+
+    /// Bumped by every change of the diagram.
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The diagram as GraphML, with the current routes when they are up to date.
+    pub(super) fn graphml(&self) -> String {
+        rustgrid_diagram::graphml::write(&self.diagram, self.routes_valid.then_some(&self.routes))
+    }
+
+    /// The routes the canvas draws (empty while a background re-route is running; the exporters
+    /// then draw those edges straight).
+    pub(super) fn routes(&self) -> Routes {
+        if self.routes_valid {
+            self.routes.clone()
+        } else {
+            Routes::new()
+        }
+    }
+
+    /// The selected tables (relations share the id space and are left out).
+    pub(super) fn selected_tables(&self) -> HashSet<u64> {
+        self.selection
+            .iter()
+            .copied()
+            .filter(|id| self.diagram.table(*id).is_some())
+            .collect()
+    }
+
+    /// The file was written with `saved`: the tab is clean again unless the diagram changed
+    /// while the write was running.
+    pub(super) fn mark_saved(&mut self, saved: &Diagram, cx: &mut Context<'_, Self>) {
+        if *self.diagram == *saved {
+            self.history.mark_saved();
+            self.restored_unsaved = false;
+        }
+        self.sync_dirty(cx);
+        cx.notify();
+    }
+
+    /// Restored from unsaved session text: keep the tab unsaved until it is saved.
+    pub(super) fn mark_restored_unsaved(&mut self) {
+        self.restored_unsaved = true;
+        self.last_dirty = true;
+    }
+
+    /// Lay out a diagram read without positions. Not an undo step: it is how the file opens.
+    pub(super) fn initial_layout(&mut self, cx: &mut Context<'_, Self>) {
+        rustgrid_diagram::layout(
+            Rc::make_mut(&mut self.diagram),
+            &self.sizes,
+            &LayoutOptions::default(),
+        );
+        self.after_model_change(cx);
+    }
+
+    pub(super) fn set_banner(&mut self, lines: Vec<String>, cx: &mut Context<'_, Self>) {
+        self.banner = lines;
+        cx.notify();
+    }
+
+    /// Ask the app to save / export this tab. Deferred: the app reads this view, which is still
+    /// being updated while a toolbar listener runs.
+    fn request_file_action(&self, action: DiagramFileAction, cx: &mut Context<'_, Self>) {
+        let app = self.app.clone();
+        let view = cx.entity();
+        cx.defer(move |cx| {
+            let _ = app.update(cx, |app, cx| app.diagram_file_action(&view, action, cx));
+        });
     }
 
     pub(super) fn set_theme(&mut self, theme: Theme, cx: &mut Context<'_, Self>) {
@@ -676,18 +758,31 @@ impl DiagramView {
             diagram.table(*id).is_some() || diagram.relations.iter().any(|r| r.id == *id)
         });
         self.hover = None;
+        self.revision += 1;
         self.reroute(cx);
-        let dirty = self.history.is_dirty();
+        // Every edit reaches the app: the session (hot exit) records an unsaved diagram's text.
+        self.last_dirty = self.is_dirty();
+        self.notify_app(cx);
+        cx.notify();
+    }
+
+    /// Tell the app when the unsaved state flipped.
+    fn sync_dirty(&mut self, cx: &mut Context<'_, Self>) {
+        let dirty = self.is_dirty();
         if dirty != self.last_dirty {
             self.last_dirty = dirty;
-            // The tab title shows `*`; the app re-renders its tab bar from its own update, after
-            // this view's update has ended.
-            let app = self.app.clone();
-            cx.defer(move |cx| {
-                let _ = app.update(cx, |_, cx| cx.notify());
-            });
+            self.notify_app(cx);
         }
         cx.notify();
+    }
+
+    /// Re-render the app (the tab title's `*`, the session). Deferred: the app re-renders from
+    /// its own update, after this view's update has ended.
+    fn notify_app(&self, cx: &mut Context<'_, Self>) {
+        let app = self.app.clone();
+        cx.defer(move |cx| {
+            let _ = app.update(cx, |_, cx| cx.notify());
+        });
     }
 
     /// One history entry for an edit that started from `before`.
@@ -1188,27 +1283,32 @@ impl DiagramView {
             .bg(rgb(theme.toolbar_bg))
             .border_b_1()
             .border_color(rgb(theme.border))
-            // Saving and exporting come with the file support.
             .child(item(
                 "diagram-save",
                 "icons/save.svg",
                 "diagram.save",
-                false,
-                Box::new(|_, _, _| {}),
+                true,
+                Box::new(cx.listener(|this, _, _, cx| {
+                    this.request_file_action(DiagramFileAction::Save, cx)
+                })),
             ))
             .child(item(
                 "diagram-save-as",
                 "icons/save.svg",
                 "diagram.save_as",
-                false,
-                Box::new(|_, _, _| {}),
+                true,
+                Box::new(cx.listener(|this, _, _, cx| {
+                    this.request_file_action(DiagramFileAction::SaveAs, cx)
+                })),
             ))
             .child(item(
                 "diagram-export",
                 "icons/export.svg",
                 "diagram.export",
-                false,
-                Box::new(|_, _, _| {}),
+                true,
+                Box::new(cx.listener(|this, _, _, cx| {
+                    this.request_file_action(DiagramFileAction::Export, cx)
+                })),
             ))
             .child(ui::toolbar_separator(theme))
             .child(item(
@@ -1276,6 +1376,65 @@ impl DiagramView {
     }
 }
 
+impl DiagramView {
+    /// The read warnings, one per line, with a dismiss button.
+    fn render_banner(&self, cx: &mut Context<'_, Self>) -> Option<impl IntoElement> {
+        if self.banner.is_empty() {
+            return None;
+        }
+        let theme = self.theme;
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .flex_none()
+                .bg(rgb(theme.toolbar_bg))
+                .border_b_1()
+                .border_color(rgb(theme.border))
+                .text_size(px(12.0))
+                .child(
+                    svg()
+                        .path("icons/warning.svg")
+                        .size(px(14.0))
+                        .flex_none()
+                        .mt_0p5()
+                        .text_color(rgb(theme.warning)),
+                )
+                .child(
+                    div()
+                        .id("diagram-banner-lines")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .max_h(px(96.0))
+                        .overflow_y_scroll()
+                        .children(self.banner.iter().map(|line| div().child(line.clone()))),
+                )
+                .child(
+                    div()
+                        .id("diagram-banner-dismiss")
+                        .flex_none()
+                        .cursor_pointer()
+                        .rounded_sm()
+                        .p_0p5()
+                        .hover(move |style| style.bg(rgb(theme.tree_hover_bg)))
+                        .on_click(cx.listener(|this, _, _, cx| this.set_banner(Vec::new(), cx)))
+                        .child(
+                            svg()
+                                .path("icons/close.svg")
+                                .size(px(14.0))
+                                .text_color(rgb(theme.text_muted)),
+                        ),
+                ),
+        )
+    }
+}
+
 impl Render for DiagramView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         if let Some(app) = self.app.upgrade() {
@@ -1340,6 +1499,9 @@ impl Render for DiagramView {
                 }),
             )
             .on_action(cx.listener(|this, _: &DiagramCancel, _, cx| this.escape(cx)))
+            .on_action(cx.listener(|this, _: &DiagramSave, _, cx| {
+                this.request_file_action(DiagramFileAction::Save, cx)
+            }))
             // Space only marks "pan with the left button"; the keystroke keeps propagating.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
                 if event.keystroke.key == "space" {
@@ -1352,6 +1514,7 @@ impl Render for DiagramView {
                 }
             }))
             .child(self.render_toolbar(cx))
+            .children(self.render_banner(cx))
             .child(
                 div()
                     .id("diagram-canvas")

@@ -377,11 +377,7 @@ impl AppView {
             TabTarget::Query(index) => self.close_query(index, cx),
             TabTarget::Design(index) => self.close_design(index, cx),
             TabTarget::Notebook(index) => self.request_close_notebook(index, cx),
-            TabTarget::Diagram(index) => {
-                if let Some(id) = self.diagrams.get(index).map(|tab| tab.id) {
-                    self.close_diagram(id, cx);
-                }
-            }
+            TabTarget::Diagram(index) => self.request_close_diagram(index, cx),
         }
     }
 

@@ -46,6 +46,7 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 rfd.workspace = true
+resvg.workspace = true
 directories.workspace = true
 sys-locale.workspace = true
 self_update.workspace = true

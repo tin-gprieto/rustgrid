@@ -171,7 +171,8 @@ gpui::actions!(
         DiagramNudgeRightFine,
         DiagramNudgeUpFine,
         DiagramNudgeDownFine,
-        DiagramCancel
+        DiagramCancel,
+        DiagramSave
     ]
 );
 
@@ -2312,6 +2313,10 @@ enum DialogKind {
     NewKey,
     /// The Redis 设置 TTL modal.
     KeyTtl,
+    /// A diagram's Save name prompt.
+    DiagramName,
+    /// A diagram's Export options.
+    DiagramExport,
 }
 
 /// A transient notification queued by a path that has no `Window`, flushed through `Root` on the
@@ -2342,6 +2347,8 @@ enum PendingAction {
     CloseDesign { index: usize },
     /// Close the notebook with this id (an id, not an index: tabs can shift meanwhile).
     CloseNotebook { id: u64 },
+    /// Close the diagram tab with this id.
+    CloseDiagram { id: u64 },
     /// Close every query/design tab (the tab menu's Close All).
     CloseAllTabs,
     /// Close every tab except `keep` (the tab menu's Close Others).
@@ -2557,6 +2564,13 @@ pub struct AppView {
     next_diagram_id: u64,
     /// The last "Untitled Design N" number handed out.
     untitled_diagrams: u32,
+    /// The Design menu's Recent files, newest first (`settings.json`).
+    recent_diagrams: Vec<std::path::PathBuf>,
+    /// The Save name prompt of a diagram without a file, and its field.
+    diagram_name_dialog: Option<diagram::DiagramNameDialog>,
+    diagram_name_input: Option<Entity<TextInput>>,
+    /// The diagram Export options dialog.
+    diagram_export_dialog: Option<diagram::DiagramExportDialog>,
     /// The ribbon's Design menu is open, anchored under the Design button (its window bounds).
     design_menu_open: bool,
     design_menu_anchor: Rc<RefCell<Bounds<Pixels>>>,
@@ -3557,6 +3571,10 @@ impl AppView {
             active_diagram: None,
             next_diagram_id: 0,
             untitled_diagrams: 0,
+            recent_diagrams: settings.recent_diagrams.clone(),
+            diagram_name_dialog: None,
+            diagram_name_input: None,
+            diagram_export_dialog: None,
             design_menu_open: false,
             design_menu_anchor: Rc::new(RefCell::new(Bounds::default())),
             query_files,
@@ -4277,6 +4295,7 @@ impl AppView {
             stop_on_error: self.stop_on_error,
             notebook_save_outputs: self.notebook_save_outputs,
             notebook_output_max_rows: self.notebook_output_max_rows,
+            recent_diagrams: self.recent_diagrams.clone(),
         }) {
             // Preferences failing to persist is not worth a modal; note it in the log line only.
             let _ = error;
@@ -4973,6 +4992,9 @@ impl AppView {
             .update(cx, |input, cx| input.set_theme(theme, cx));
         for tab in &self.diagrams {
             tab.view.update(cx, |view, cx| view.set_theme(theme, cx));
+        }
+        if let Some(input) = self.diagram_name_input.as_ref() {
+            input.update(cx, |input, cx| input.set_theme(theme, cx));
         }
         if let Some(input) = self.db_name_input.as_ref() {
             input.update(cx, |input, cx| input.set_theme(theme, cx));
