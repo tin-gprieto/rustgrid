@@ -7770,6 +7770,7 @@ dependencies = [
 name = "rustgrid-diagram"
 version = "0.1.15"
 dependencies = [
+ "quick-xml",
  "rustgrid-core",
  "thiserror 2.0.20",
 ]
