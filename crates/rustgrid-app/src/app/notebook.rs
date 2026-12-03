@@ -1167,6 +1167,7 @@ impl AppView {
             return;
         }
         self.active_notebook = Some(index);
+        self.active_diagram = None;
         self.active_query = None;
         self.active_design = None;
         self.active_grid = None;

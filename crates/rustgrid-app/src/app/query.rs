@@ -177,6 +177,7 @@ impl AppView {
         self.active_grid = None;
         self.active_design = None;
         self.active_notebook = None;
+        self.active_diagram = None;
         self.clear_object_search_unless_kept(cx);
         self.query_focus_pending = true;
         self.main_tab = MainTab::Queries;
@@ -262,6 +263,7 @@ impl AppView {
         self.active_grid = None;
         self.active_design = None;
         self.active_notebook = None;
+        self.active_diagram = None;
         // Switching to a query tab clears every list's search unless 保留对象搜索 keeps them.
         self.clear_object_search_unless_kept(cx);
         self.query_focus_pending = true;
@@ -282,6 +284,7 @@ impl AppView {
         }
         self.active_design = None;
         self.active_notebook = None;
+        self.active_diagram = None;
         self.active_grid = self
             .queries
             .get(index)
@@ -374,6 +377,11 @@ impl AppView {
             TabTarget::Query(index) => self.close_query(index, cx),
             TabTarget::Design(index) => self.close_design(index, cx),
             TabTarget::Notebook(index) => self.request_close_notebook(index, cx),
+            TabTarget::Diagram(index) => {
+                if let Some(id) = self.diagrams.get(index).map(|tab| tab.id) {
+                    self.close_diagram(id, cx);
+                }
+            }
         }
     }
 
@@ -398,6 +406,7 @@ impl AppView {
                     self.close_design_now(self.designs.len() - 1, cx);
                 }
                 self.close_all_notebooks(cx);
+                self.close_all_diagrams(cx);
                 let mut index = self.grids.len();
                 while index > 0 {
                     index -= 1;
@@ -423,6 +432,7 @@ impl AppView {
                     self.close_design_now(self.designs.len() - 1, cx);
                 }
                 self.close_all_notebooks(cx);
+                self.close_all_diagrams(cx);
                 let mut index = self.queries.len();
                 while index > 0 {
                     index -= 1;
@@ -445,6 +455,7 @@ impl AppView {
                     self.close_grid(self.grids.len() - 1, cx);
                 }
                 self.close_all_notebooks(cx);
+                self.close_all_diagrams(cx);
                 let mut index = self.designs.len();
                 while index > 0 {
                     index -= 1;
@@ -472,6 +483,7 @@ impl AppView {
                 while !self.designs.is_empty() {
                     self.close_design_now(self.designs.len() - 1, cx);
                 }
+                self.close_all_diagrams(cx);
                 let others: Vec<u64> = self
                     .notebooks
                     .iter()
@@ -485,6 +497,33 @@ impl AppView {
                     keep_id.and_then(|id| self.notebooks.iter().position(|tab| tab.id == id))
                 {
                     self.activate_notebook(position, cx);
+                }
+            }
+            TabTarget::Diagram(keep) => {
+                let keep_id = self.diagrams.get(keep).map(|tab| tab.id);
+                while !self.queries.is_empty() {
+                    self.close_query_now(self.queries.len() - 1, cx);
+                }
+                while !self.grids.is_empty() {
+                    self.close_grid(self.grids.len() - 1, cx);
+                }
+                while !self.designs.is_empty() {
+                    self.close_design_now(self.designs.len() - 1, cx);
+                }
+                self.close_all_notebooks(cx);
+                let others: Vec<u64> = self
+                    .diagrams
+                    .iter()
+                    .map(|tab| tab.id)
+                    .filter(|id| Some(*id) != keep_id)
+                    .collect();
+                for id in others {
+                    self.close_diagram(id, cx);
+                }
+                if let Some(position) =
+                    keep_id.and_then(|id| self.diagrams.iter().position(|tab| tab.id == id))
+                {
+                    self.activate_diagram(position, cx);
                 }
             }
         }
@@ -511,6 +550,7 @@ impl AppView {
             self.close_design_now(self.designs.len() - 1, cx);
         }
         self.close_all_notebooks(cx);
+        self.close_all_diagrams(cx);
     }
 
     pub(super) fn query_connection_options(&self) -> Vec<(String, String)> {
@@ -3732,6 +3772,12 @@ impl AppView {
                 .enumerate()
                 .map(|(index, tab)| (TabKey::Notebook(tab.id), TabTarget::Notebook(index))),
         );
+        present.extend(
+            self.diagrams
+                .iter()
+                .enumerate()
+                .map(|(index, tab)| (TabKey::Diagram(tab.id), TabTarget::Diagram(index))),
+        );
         let mut sequence = self.tab_sequence.borrow_mut();
         sequence.retain(|key| present.iter().any(|(present, _)| present == key));
         for (key, _) in &present {
@@ -3761,6 +3807,9 @@ impl AppView {
         if let Some(index) = self.active_notebook {
             return Some(TabTarget::Notebook(index));
         }
+        if let Some(index) = self.active_diagram {
+            return Some(TabTarget::Diagram(index));
+        }
         self.active_grid
             .filter(|&index| {
                 self.grids
@@ -3777,6 +3826,7 @@ impl AppView {
                 self.active_query = None;
                 self.active_design = None;
                 self.active_notebook = None;
+                self.active_diagram = None;
                 self.activate_grid(Some(index), cx);
             }
             Some(TabTarget::Design(index)) => {
@@ -3785,11 +3835,13 @@ impl AppView {
                 self.activate_design(Some(index), cx);
             }
             Some(TabTarget::Notebook(index)) => self.activate_notebook(index, cx),
+            Some(TabTarget::Diagram(index)) => self.activate_diagram(index, cx),
             None => {
                 self.active_query = None;
                 self.active_grid = None;
                 self.active_design = None;
                 self.active_notebook = None;
+                self.active_diagram = None;
                 // The Objects pane lists the items of the current section (tables, views,
                 // queries, backups, ...), so the section is kept.
                 cx.notify();

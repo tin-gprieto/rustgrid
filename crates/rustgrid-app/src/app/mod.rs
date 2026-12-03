@@ -152,6 +152,32 @@ gpui::actions!(
     ]
 );
 
+// Diagram canvas commands (`diagram_view.rs`), bound in `DIAGRAM_CONTEXT`.
+gpui::actions!(
+    diagram,
+    [
+        DiagramUndo,
+        DiagramRedo,
+        DiagramDelete,
+        DiagramSelectAll,
+        DiagramFit,
+        DiagramZoomIn,
+        DiagramZoomOut,
+        DiagramNudgeLeft,
+        DiagramNudgeRight,
+        DiagramNudgeUp,
+        DiagramNudgeDown,
+        DiagramNudgeLeftFine,
+        DiagramNudgeRightFine,
+        DiagramNudgeUpFine,
+        DiagramNudgeDownFine,
+        DiagramCancel
+    ]
+);
+
+/// Key context of a diagram tab (toolbar + canvas).
+const DIAGRAM_CONTEXT: &str = "Diagram";
+
 // Workspace-wide commands, handled on the main window's root (`WORKSPACE_CONTEXT`), so they work
 // from any pane.
 gpui::actions!(
@@ -1572,6 +1598,7 @@ enum TabKey {
     Query(u64),
     Design(u64),
     Notebook(u64),
+    Diagram(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1580,6 +1607,7 @@ enum TabTarget {
     Query(usize),
     Design(usize),
     Notebook(usize),
+    Diagram(usize),
 }
 
 struct TabMenu {
@@ -2522,6 +2550,16 @@ pub struct AppView {
     /// The pinned database session of each notebook, by notebook id. Kept apart from the tab
     /// because a session is not `Clone` and is not tab state.
     notebook_sessions: std::collections::HashMap<u64, runsql::ScriptSessionGuard>,
+    /// Open diagram ("Design") tabs.
+    diagrams: Vec<diagram::DiagramTab>,
+    /// The diagram tab shown now, indexed into `diagrams`. Cleared wherever `active_notebook` is.
+    active_diagram: Option<usize>,
+    next_diagram_id: u64,
+    /// The last "Untitled Design N" number handed out.
+    untitled_diagrams: u32,
+    /// The ribbon's Design menu is open, anchored under the Design button (its window bounds).
+    design_menu_open: bool,
+    design_menu_anchor: Rc<RefCell<Bounds<Pixels>>>,
     /// Saved queries, as individual `.sql` files under the config dir's `queries/` tree.
     query_files: Vec<QueryFileInfo>,
     /// The saved query highlighted in the Queries list, indexed into `query_files`. This is the
@@ -3212,6 +3250,8 @@ mod database;
 mod db_dialog;
 mod design;
 mod design_view;
+mod diagram;
+mod diagram_view;
 mod dialogs;
 mod dump;
 mod export;
@@ -3513,6 +3553,12 @@ impl AppView {
             notebook_param_inputs: std::collections::HashMap::new(),
             next_notebook_id: 0,
             notebook_sessions: std::collections::HashMap::new(),
+            diagrams: Vec::new(),
+            active_diagram: None,
+            next_diagram_id: 0,
+            untitled_diagrams: 0,
+            design_menu_open: false,
+            design_menu_anchor: Rc::new(RefCell::new(Bounds::default())),
             query_files,
             saved_query_selected: None,
             query_selection: ListSelection::default(),
@@ -4842,6 +4888,11 @@ impl AppView {
             notebook.database.hash(&mut hasher);
             notebook.dirty.hash(&mut hasher);
         }
+        self.active_diagram.hash(&mut hasher);
+        // Diagram tab titles: name, file and the unsaved marker.
+        for tab in &self.diagrams {
+            tab.title(cx).hash(&mut hasher);
+        }
         self.grids.len().hash(&mut hasher);
         for grid in &self.grids {
             let grid = grid.read(cx);
@@ -4920,6 +4971,9 @@ impl AppView {
         }
         self.routine_find_input
             .update(cx, |input, cx| input.set_theme(theme, cx));
+        for tab in &self.diagrams {
+            tab.view.update(cx, |view, cx| view.set_theme(theme, cx));
+        }
         if let Some(input) = self.db_name_input.as_ref() {
             input.update(cx, |input, cx| input.set_theme(theme, cx));
         }
@@ -5072,6 +5126,7 @@ impl AppView {
             && self.active_query.is_none()
             && self.active_design.is_none()
             && self.active_notebook.is_none()
+            && self.active_diagram.is_none()
             && let Some(pane) = self.object_pane.clone()
         {
             div()
@@ -5454,6 +5509,12 @@ impl Render for AppView {
                     }
                     Some(TabTarget::Grid(_)) => self.grid_focus_pending = true,
                     Some(TabTarget::Query(_)) => self.query_focus_pending = true,
+                    Some(TabTarget::Diagram(index)) => {
+                        if let Some(tab) = self.diagrams.get(index) {
+                            let focus = tab.view.read(cx).focus.clone();
+                            window.focus(&focus, cx);
+                        }
+                    }
                     Some(TabTarget::Design(_)) | Some(TabTarget::Notebook(_)) => {}
                 }
             }
@@ -5616,6 +5677,10 @@ impl Render for AppView {
 
         if self.connect_menu_open {
             root = root.child(self.render_connect_menu(cx));
+        }
+
+        if self.design_menu_open {
+            root = root.child(self.render_design_menu(cx));
         }
 
         if let Some(menu) = self.context_menu.as_ref() {

@@ -28,6 +28,7 @@ rustgrid-odbc = { workspace = true, optional = true }
 rustgrid-config.workspace = true
 rustgrid-mcp.workspace = true
 rustgrid-notebook.workspace = true
+rustgrid-diagram.workspace = true
 gpui.workspace = true
 gpui-kit.workspace = true
 lsp-types.workspace = true

@@ -19,24 +19,28 @@ use gpui_kit::component::input::ShowCompletions;
 
 use super::{
     BACKUP_LIST_CONTEXT, BackupFocusSearch, CloseActiveTab, CloseAllTabs, CloseOtherTabs,
-    CopyBackupFile, CopyQueryFile, CopyStatusSql, DESIGNER_CONTEXT, DeleteTransferConfig,
-    DesignerCopy, DesignerDeleteRows, DesignerDetails, DesignerFind, DesignerInsertRow,
-    DesignerMoveDown, DesignerMoveUp, DesignerPaste, DesignerSelectAll, DuplicateLines,
-    GRID_CONTEXT, GRID_STATUS_CONTEXT, GridDuplicateRow, GridEditValue, GridFirstCell,
-    GridInsertRow, GridLastCell, GridNextCell, GridPageDown, GridPageUp, GridPrevCell, GridRefresh,
-    GridRowEnd, GridRowStart, GridSelectPageDown, GridSelectPageUp, MoveLinesDown, MoveLinesUp,
-    NOTEBOOK_CONTEXT, NOTEBOOK_INPUT_CONTEXT, NOTEBOOK_VIEW_CONTEXT, NewQueryTab, NextTab,
-    NotebookLeaveEdit, NotebookRunAdvance, NotebookRunCell, NotebookRunInsert, NotebookSave,
-    NotebookSaveAs, OBJECT_LIST_CONTEXT, ObjectDown, ObjectEnd, ObjectFocusSearch, ObjectHome,
-    ObjectLeft, ObjectOpen, ObjectPageDown, ObjectPageUp, ObjectRename, ObjectRight,
-    ObjectSelectAll, ObjectUp, OpenTransferConfig, PAGE_CONTEXT, PasteBackupFile, PasteQueryFile,
-    PrevTab, QUERY_EDITOR_CONTEXT, QUERY_LIST_CONTEXT, QueryFocusSearch, ROW_FORM_CONTEXT,
-    RefreshPage, RenameBackupFile, RenameQueryFile, RunQuery, RunSelectedQuery, SaveDesign,
-    SaveQuery, SaveRowForm, SelectAllBackups, SelectAllOccurrences, SelectAllQueries,
-    SelectAllStatusSql, SelectAllTransfers, SwapLineUp, TRANSFER_LIST_CONTEXT, TREE_CONTEXT,
-    ToggleComment, TreeCollapse, TreeDown, TreeEnd, TreeExpand, TreeFocusSearch, TreeHome,
-    TreeOpen, TreePageDown, TreePageUp, TreeRename, TreeSelectAll, TreeUp, USER_LIST_CONTEXT,
-    UserFocusSearch, WORKSPACE_CONTEXT,
+    CopyBackupFile, CopyQueryFile, CopyStatusSql, DESIGNER_CONTEXT, DIAGRAM_CONTEXT,
+    DeleteTransferConfig, DesignerCopy, DesignerDeleteRows, DesignerDetails, DesignerFind,
+    DesignerInsertRow, DesignerMoveDown, DesignerMoveUp, DesignerPaste, DesignerSelectAll,
+    DiagramCancel, DiagramDelete, DiagramFit, DiagramNudgeDown, DiagramNudgeDownFine,
+    DiagramNudgeLeft, DiagramNudgeLeftFine, DiagramNudgeRight, DiagramNudgeRightFine,
+    DiagramNudgeUp, DiagramNudgeUpFine, DiagramRedo, DiagramSelectAll, DiagramUndo, DiagramZoomIn,
+    DiagramZoomOut, DuplicateLines, GRID_CONTEXT, GRID_STATUS_CONTEXT, GridDuplicateRow,
+    GridEditValue, GridFirstCell, GridInsertRow, GridLastCell, GridNextCell, GridPageDown,
+    GridPageUp, GridPrevCell, GridRefresh, GridRowEnd, GridRowStart, GridSelectPageDown,
+    GridSelectPageUp, MoveLinesDown, MoveLinesUp, NOTEBOOK_CONTEXT, NOTEBOOK_INPUT_CONTEXT,
+    NOTEBOOK_VIEW_CONTEXT, NewQueryTab, NextTab, NotebookLeaveEdit, NotebookRunAdvance,
+    NotebookRunCell, NotebookRunInsert, NotebookSave, NotebookSaveAs, OBJECT_LIST_CONTEXT,
+    ObjectDown, ObjectEnd, ObjectFocusSearch, ObjectHome, ObjectLeft, ObjectOpen, ObjectPageDown,
+    ObjectPageUp, ObjectRename, ObjectRight, ObjectSelectAll, ObjectUp, OpenTransferConfig,
+    PAGE_CONTEXT, PasteBackupFile, PasteQueryFile, PrevTab, QUERY_EDITOR_CONTEXT,
+    QUERY_LIST_CONTEXT, QueryFocusSearch, ROW_FORM_CONTEXT, RefreshPage, RenameBackupFile,
+    RenameQueryFile, RunQuery, RunSelectedQuery, SaveDesign, SaveQuery, SaveRowForm,
+    SelectAllBackups, SelectAllOccurrences, SelectAllQueries, SelectAllStatusSql,
+    SelectAllTransfers, SwapLineUp, TRANSFER_LIST_CONTEXT, TREE_CONTEXT, ToggleComment,
+    TreeCollapse, TreeDown, TreeEnd, TreeExpand, TreeFocusSearch, TreeHome, TreeOpen, TreePageDown,
+    TreePageUp, TreeRename, TreeSelectAll, TreeUp, USER_LIST_CONTEXT, UserFocusSearch,
+    WORKSPACE_CONTEXT,
 };
 
 /// Where a command lives, for grouping the 快捷键 page.
@@ -49,11 +53,12 @@ pub(super) enum CommandGroup {
     QueryEditor,
     Notebook,
     Designer,
+    Diagram,
     Lists,
 }
 
 impl CommandGroup {
-    pub(super) const ALL: [CommandGroup; 8] = [
+    pub(super) const ALL: [CommandGroup; 9] = [
         CommandGroup::General,
         CommandGroup::ConnectionTree,
         CommandGroup::ObjectList,
@@ -61,6 +66,7 @@ impl CommandGroup {
         CommandGroup::QueryEditor,
         CommandGroup::Notebook,
         CommandGroup::Designer,
+        CommandGroup::Diagram,
         CommandGroup::Lists,
     ];
 
@@ -74,6 +80,7 @@ impl CommandGroup {
             CommandGroup::QueryEditor => "keymap.group.query_editor",
             CommandGroup::Notebook => "keymap.group.notebook",
             CommandGroup::Designer => "keymap.group.designer",
+            CommandGroup::Diagram => "keymap.group.diagram",
             CommandGroup::Lists => "keymap.group.lists",
         }
     }
@@ -193,6 +200,20 @@ macro_rules! editor_command {
         nav_command!(
             CommandGroup::QueryEditor,
             QUERY_EDITOR_CONTEXT,
+            $id,
+            $label,
+            $keys,
+            $action
+        )
+    };
+}
+
+/// A diagram-canvas command.
+macro_rules! diagram_command {
+    ($id:literal, $label:literal, $keys:expr, $action:expr) => {
+        nav_command!(
+            CommandGroup::Diagram,
+            DIAGRAM_CONTEXT,
             $id,
             $label,
             $keys,
@@ -795,6 +816,103 @@ pub(super) const COMMANDS: &[Command] = &[
         "keymap.query.show_completions",
         &["ctrl-space"],
         ShowCompletions
+    ),
+    diagram_command!(
+        "diagram.undo",
+        "diagram.undo",
+        &["secondary-z"],
+        DiagramUndo
+    ),
+    Command {
+        id: "diagram.redo",
+        label_key: "diagram.redo",
+        group: CommandGroup::Diagram,
+        context: DIAGRAM_CONTEXT,
+        defaults: &["ctrl-y"],
+        mac_defaults: Some(&["cmd-shift-z"]),
+        bind: bind!(DiagramRedo),
+    },
+    Command {
+        id: "diagram.delete",
+        label_key: "keymap.diagram.delete",
+        group: CommandGroup::Diagram,
+        context: DIAGRAM_CONTEXT,
+        defaults: &["delete"],
+        mac_defaults: Some(&["backspace", "delete"]),
+        bind: bind!(DiagramDelete),
+    },
+    diagram_command!(
+        "diagram.select_all",
+        "keymap.diagram.select_all",
+        &["secondary-a"],
+        DiagramSelectAll
+    ),
+    diagram_command!("diagram.fit", "diagram.fit", &["secondary-0"], DiagramFit),
+    diagram_command!(
+        "diagram.zoom_in",
+        "diagram.zoom_in",
+        &["secondary-="],
+        DiagramZoomIn
+    ),
+    diagram_command!(
+        "diagram.zoom_out",
+        "diagram.zoom_out",
+        &["secondary--"],
+        DiagramZoomOut
+    ),
+    diagram_command!(
+        "diagram.nudge_left",
+        "keymap.diagram.nudge_left",
+        &["left"],
+        DiagramNudgeLeft
+    ),
+    diagram_command!(
+        "diagram.nudge_right",
+        "keymap.diagram.nudge_right",
+        &["right"],
+        DiagramNudgeRight
+    ),
+    diagram_command!(
+        "diagram.nudge_up",
+        "keymap.diagram.nudge_up",
+        &["up"],
+        DiagramNudgeUp
+    ),
+    diagram_command!(
+        "diagram.nudge_down",
+        "keymap.diagram.nudge_down",
+        &["down"],
+        DiagramNudgeDown
+    ),
+    diagram_command!(
+        "diagram.nudge_left_fine",
+        "keymap.diagram.nudge_left_fine",
+        &["shift-left"],
+        DiagramNudgeLeftFine
+    ),
+    diagram_command!(
+        "diagram.nudge_right_fine",
+        "keymap.diagram.nudge_right_fine",
+        &["shift-right"],
+        DiagramNudgeRightFine
+    ),
+    diagram_command!(
+        "diagram.nudge_up_fine",
+        "keymap.diagram.nudge_up_fine",
+        &["shift-up"],
+        DiagramNudgeUpFine
+    ),
+    diagram_command!(
+        "diagram.nudge_down_fine",
+        "keymap.diagram.nudge_down_fine",
+        &["shift-down"],
+        DiagramNudgeDownFine
+    ),
+    diagram_command!(
+        "diagram.cancel",
+        "keymap.diagram.cancel",
+        &["escape"],
+        DiagramCancel
     ),
 ];
 

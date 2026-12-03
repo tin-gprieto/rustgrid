@@ -1690,6 +1690,7 @@ impl AppView {
         if self.active_query.is_some()
             || self.active_design.is_some()
             || self.active_notebook.is_some()
+            || self.active_diagram.is_some()
         {
             return None;
         }

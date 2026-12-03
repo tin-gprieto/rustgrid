@@ -7686,6 +7686,7 @@ dependencies = [
  "rustgrid-clickhouse",
  "rustgrid-config",
  "rustgrid-core",
+ "rustgrid-diagram",
  "rustgrid-export",
  "rustgrid-import",
  "rustgrid-mcp",

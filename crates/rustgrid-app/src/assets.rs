@@ -44,6 +44,7 @@ impl AssetSource for Assets {
             "icons/notebook.svg" => Some(include_bytes!("../assets/icons/notebook.svg")),
             "icons/backups.svg" => Some(include_bytes!("../assets/icons/backups.svg")),
             "icons/sync.svg" => Some(include_bytes!("../assets/icons/sync.svg")),
+            "icons/diagram.svg" => Some(include_bytes!("../assets/icons/diagram.svg")),
             "icons/events.svg" => Some(include_bytes!("../assets/icons/events.svg")),
             "icons/chevron-right.svg" => Some(include_bytes!("../assets/icons/chevron-right.svg")),
             "icons/chevron-down.svg" => Some(include_bytes!("../assets/icons/chevron-down.svg")),
