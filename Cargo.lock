@@ -7767,6 +7767,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustgrid-diagram"
+version = "0.1.15"
+dependencies = [
+ "rustgrid-core",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "rustgrid-export"
 version = "0.1.15"
 dependencies = [

@@ -6,6 +6,7 @@ members = [
     "crates/rustgrid-export",
     "crates/rustgrid-import",
     "crates/rustgrid-notebook",
+    "crates/rustgrid-diagram",
     "crates/rustgrid-mysql",
     "crates/rustgrid-sqlite",
     "crates/rustgrid-sqlserver",
@@ -38,6 +39,7 @@ rustgrid-backup = { path = "crates/rustgrid-backup" }
 rustgrid-export = { path = "crates/rustgrid-export" }
 rustgrid-import = { path = "crates/rustgrid-import" }
 rustgrid-notebook = { path = "crates/rustgrid-notebook" }
+rustgrid-diagram = { path = "crates/rustgrid-diagram" }
 rustgrid-mysql = { path = "crates/rustgrid-mysql" }
 rustgrid-sqlite = { path = "crates/rustgrid-sqlite" }
 rustgrid-sqlserver = { path = "crates/rustgrid-sqlserver" }
