@@ -274,3 +274,65 @@ fn two_hundred_tables_in_under_a_second() {
     assert_eq!(routes.len(), diagram.relations.len());
     assert!(elapsed.as_secs_f32() < 1.0, "took {elapsed:?}");
 }
+
+/// Asserts a same-column self reference loops out and back instead of collapsing to a point.
+fn assert_self_loop(route: &[Point]) {
+    let mut distinct: Vec<Point> = Vec::new();
+    for p in route {
+        if !distinct
+            .iter()
+            .any(|q| (q.x - p.x).abs() < EPS && (q.y - p.y).abs() < EPS)
+        {
+            distinct.push(*p);
+        }
+    }
+    assert!(distinct.len() >= 3, "self loop collapsed: {route:?}");
+    for pair in route.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        assert!(
+            (a.x - b.x).abs() < EPS || (a.y - b.y).abs() < EPS,
+            "diagonal segment {a:?} -> {b:?}"
+        );
+    }
+    let (first, last) = (route[0], route[route.len() - 1]);
+    assert!(
+        (first.x - last.x).abs() > EPS || (first.y - last.y).abs() > EPS,
+        "self loop ends coincide: {route:?}"
+    );
+}
+
+#[test]
+fn same_column_self_reference_is_a_visible_loop() {
+    let options = RouteOptions::default();
+    let mut diagram = Diagram::new("d", Origin::Free);
+    diagram.tables = vec![table(1, 0.0, 0.0, 3), table(2, 400.0, 0.0, 3)];
+    // One loop on a middle row, one on the last row (which must turn upwards).
+    diagram.relations = vec![
+        relation(10, (1, "c1"), (1, "c1")),
+        relation(11, (2, "c2"), (2, "c2")),
+    ];
+    let sizes = sizes(&diagram, &options);
+    let routes = route_all(&diagram, &sizes, &options);
+    assert_valid(&diagram, &sizes, &routes, options.margin);
+    for id in [10, 11] {
+        assert_self_loop(&routes[&id]);
+        let route = straight(
+            &diagram,
+            &sizes,
+            &options,
+            &diagram.relations[(id - 10) as usize],
+        )
+        .unwrap();
+        assert_self_loop(&route);
+    }
+    // Both ends stay on the box's side, within the box's rows.
+    for (id, table) in [(10u64, 0usize), (11, 1)] {
+        let t = &diagram.tables[table];
+        let size = sizes[&t.id];
+        let route = &routes[&id];
+        for p in [route[0], route[route.len() - 1]] {
+            assert!((p.x - (t.pos.x + size.width)).abs() < EPS, "{route:?}");
+            assert!(p.y > t.pos.y && p.y < t.pos.y + size.height, "{route:?}");
+        }
+    }
+}

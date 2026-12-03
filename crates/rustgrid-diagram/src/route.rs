@@ -122,7 +122,44 @@ pub fn straight(
     relation: &Relation,
 ) -> Option<Vec<Point>> {
     let (from, to) = ports(diagram, sizes, options, relation)?;
-    Some(vec![from.point, to.point])
+    Some(
+        self_loop(diagram, sizes, options, relation, from, to)
+            .unwrap_or_else(|| vec![from.point, to.point]),
+    )
+}
+
+/// The route of a relation whose two ports coincide (a column referencing itself): out to the
+/// stub, one row down (up on the box's last row), and back in to the side, so the route is
+/// visible and both of its ends have a direction. `None` when the ports are distinct.
+fn self_loop(
+    diagram: &Diagram,
+    sizes: &HashMap<u64, Size>,
+    options: &RouteOptions,
+    relation: &Relation,
+    from: Port,
+    to: Port,
+) -> Option<Vec<Point>> {
+    if (from.point.x - to.point.x).abs() >= EPS || (from.point.y - to.point.y).abs() >= EPS {
+        return None;
+    }
+    let table = diagram.table(relation.to.table)?;
+    let bottom = table.pos.y + size_of(sizes, table.id).height;
+    let p = from.point;
+    let dy = if p.y + options.row_height < bottom {
+        options.row_height
+    } else {
+        -options.row_height
+    };
+    let x = p.x + from.out * options.margin;
+    Some(vec![
+        p,
+        Point { x, y: p.y },
+        Point { x, y: p.y + dy },
+        Point {
+            x: p.x,
+            y: p.y + dy,
+        },
+    ])
 }
 
 /// Routes every relationship whose two tables are in the diagram.
@@ -178,6 +215,10 @@ pub fn route_all(diagram: &Diagram, sizes: &HashMap<u64, Size>, options: &RouteO
 
     let mut routed: Vec<(u64, u64, u64, Vec<Point>)> = Vec::with_capacity(jobs.len());
     for (relation, from, to) in jobs {
+        if let Some(points) = self_loop(diagram, sizes, options, relation, from, to) {
+            routed.push((relation.id, relation.from.table, relation.to.table, points));
+            continue;
+        }
         let (start, goal) = (stub(from), stub(to));
         let path = grid
             .node_at(start)

@@ -189,3 +189,55 @@ fn transparent_background_draws_no_backdrop() {
     let transparent = parse(&render(None, &style));
     assert_eq!(opaque.rects, transparent.rects + 1);
 }
+
+#[test]
+fn same_column_self_reference_draws_both_ends() {
+    let mut diagram = Diagram::new("d", Origin::Free);
+    diagram.tables = vec![DiagramTable {
+        id: 1,
+        name: "nodes".into(),
+        schema: None,
+        columns: vec![
+            column("id", "integer", true),
+            column("next", "integer", false),
+        ],
+        pos: Point { x: 0.0, y: 0.0 },
+    }];
+    diagram.relations = vec![Relation {
+        id: 10,
+        from: Endpoint {
+            table: 1,
+            columns: vec!["id".into()],
+        },
+        to: Endpoint {
+            table: 1,
+            columns: vec!["id".into()],
+        },
+        cardinality: Cardinality::ManyToMany,
+        name: String::new(),
+    }];
+    let style = SvgStyle::default();
+    let options = RouteOptions {
+        header_height: style.header_height,
+        row_height: style.row_height,
+        ..RouteOptions::default()
+    };
+    let sizes: HashMap<u64, Size> = [(
+        1,
+        Size {
+            width: 180.0,
+            height: style.header_height + style.row_height * 2.0,
+        },
+    )]
+    .into_iter()
+    .collect();
+    let routes = route_all(&diagram, &sizes, &options);
+    let svg = to_svg(&diagram, &routes, &sizes, &style, None);
+    let end = svg
+        .split("class=\"end\"")
+        .nth(1)
+        .expect("the self reference draws its end markers");
+    let d = end.split("d=\"").nth(1).unwrap().split('"').next().unwrap();
+    // Two many-ends: three prongs each.
+    assert_eq!(d.matches('M').count(), 6, "{d}");
+}
