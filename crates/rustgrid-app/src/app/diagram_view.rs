@@ -9,8 +9,8 @@ use gpui::{
     TextRun, point, quad,
 };
 use rustgrid_diagram::{
-    Cardinality, Diagram, DiagramColumn, DiagramTable, Endpoint, History, LayoutOptions,
-    Point as DPoint, Rect as DRect, RouteOptions, Routes, Size as DSize,
+    Cardinality, DEFAULT_NOTE_SIZE, Diagram, DiagramColumn, DiagramNote, DiagramTable, Endpoint,
+    History, LayoutOptions, Point as DPoint, Rect as DRect, RouteOptions, Routes, Size as DSize,
 };
 
 use super::diagram::DiagramFileAction;
@@ -190,6 +190,14 @@ pub(super) fn table_sizes(diagram: &Diagram) -> HashMap<u64, DSize> {
         .collect()
 }
 
+/// A note's box.
+fn note_rect(note: &DiagramNote) -> DRect {
+    DRect {
+        origin: note.pos,
+        size: note.size,
+    }
+}
+
 /// Each relation's drawn polyline, by relation id.
 pub(super) type EdgeLines = Vec<(u64, Vec<DPoint>)>;
 
@@ -209,17 +217,22 @@ pub(super) enum Hit {
     Header {
         table: u64,
     },
+    /// A note (notes are painted above the tables, so they are hit first).
+    Note {
+        note: u64,
+    },
     Edge {
         relation: u64,
     },
     Empty,
 }
 
-/// One entry of the hit-test grid: a table (by index into `Diagram::tables`) or an edge (by index
-/// into the edge list).
+/// One entry of the hit-test grid: a table (by index into `Diagram::tables`), a note (into
+/// `Diagram::notes`) or an edge (by index into the edge list).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum IndexItem {
     Table(usize),
+    Note(usize),
     Edge(usize),
 }
 
@@ -264,7 +277,7 @@ pub(super) fn polyline_bounds(points: &[DPoint]) -> DRect {
 }
 
 impl GridIndex {
-    /// Index every table box and every edge polyline (`edges` holds each relation id with its
+    /// Index every table box, note and edge polyline (`edges` holds each relation id with its
     /// drawn points).
     pub(super) fn build(
         diagram: &Diagram,
@@ -279,6 +292,11 @@ impl GridIndex {
             };
             for cell in cell_range(rect) {
                 cells.entry(cell).or_default().push(IndexItem::Table(index));
+            }
+        }
+        for (index, note) in diagram.notes.iter().enumerate() {
+            for cell in cell_range(note_rect(note)) {
+                cells.entry(cell).or_default().push(IndexItem::Note(index));
             }
         }
         for (index, (_, points)) in edges.iter().enumerate() {
@@ -342,8 +360,9 @@ fn distance_to_segment(point: DPoint, a: DPoint, b: DPoint) -> f32 {
     (x * x + y * y).sqrt()
 }
 
-/// What the world point `world` hits at `zoom`: a row's side handle (only when `handles`), a column
-/// row, a header, an edge within 4 px, or nothing. The topmost (last painted) box wins.
+/// What the world point `world` hits at `zoom`: a note, a row's side handle (only when `handles`),
+/// a column row, a header, an edge within 4 px, or nothing. Notes are painted above the tables, so
+/// they come first; among boxes of one kind the topmost (last painted) wins.
 pub(super) fn hit_test(
     diagram: &Diagram,
     sizes: &HashMap<u64, DSize>,
@@ -367,11 +386,22 @@ pub(super) fn hit_test(
         },
     });
     // The last painted box is on top, so look at the highest indexes first.
+    let note = items
+        .iter()
+        .rev()
+        .filter_map(|item| match item {
+            IndexItem::Note(index) => diagram.notes.get(*index),
+            _ => None,
+        })
+        .find(|note| contains(note_rect(note), world));
+    if let Some(note) = note {
+        return Hit::Note { note: note.id };
+    }
     let mut tables: Vec<usize> = items
         .iter()
         .filter_map(|item| match item {
             IndexItem::Table(index) => Some(*index),
-            IndexItem::Edge(_) => None,
+            _ => None,
         })
         .collect();
     tables.reverse();
@@ -419,7 +449,7 @@ pub(super) fn hit_test(
         .iter()
         .filter_map(|item| match item {
             IndexItem::Edge(index) => edges.get(*index),
-            IndexItem::Table(_) => None,
+            _ => None,
         })
         .filter_map(|(relation, points)| {
             points
@@ -436,26 +466,54 @@ pub(super) fn hit_test(
     }
 }
 
-/// The ids of the tables whose box touches `rect`.
-pub(super) fn tables_in_rect(
+/// The ids of the tables and notes whose box touches `rect`.
+pub(super) fn items_in_rect(
     diagram: &Diagram,
     sizes: &HashMap<u64, DSize>,
     rect: DRect,
 ) -> Vec<u64> {
-    diagram
-        .tables
+    let tables = diagram.tables.iter().filter(|table| {
+        intersects(
+            rect,
+            DRect {
+                origin: table.pos,
+                size: sizes.get(&table.id).copied().unwrap_or_default(),
+            },
+        )
+    });
+    let notes = diagram
+        .notes
         .iter()
-        .filter(|table| {
-            intersects(
-                rect,
-                DRect {
-                    origin: table.pos,
-                    size: sizes.get(&table.id).copied().unwrap_or_default(),
-                },
-            )
-        })
+        .filter(|note| intersects(rect, note_rect(note)));
+    tables
         .map(|table| table.id)
+        .chain(notes.map(|note| note.id))
         .collect()
+}
+
+/// Where the selected tables and notes are: what a Move drag starts from.
+pub(super) fn item_origins(diagram: &Diagram, selection: &BTreeSet<u64>) -> Vec<(u64, DPoint)> {
+    let tables = diagram.tables.iter().map(|table| (table.id, table.pos));
+    let notes = diagram.notes.iter().map(|note| (note.id, note.pos));
+    tables
+        .chain(notes)
+        .filter(|(id, _)| selection.contains(id))
+        .collect()
+}
+
+/// Put each table or note of `origins` at its origin moved by `(dx, dy)`.
+pub(super) fn move_items(diagram: &mut Diagram, origins: &[(u64, DPoint)], dx: f32, dy: f32) {
+    for (id, origin) in origins {
+        let pos = DPoint {
+            x: origin.x + dx,
+            y: origin.y + dy,
+        };
+        if let Some(table) = diagram.tables.iter_mut().find(|table| table.id == *id) {
+            table.pos = pos;
+        } else if let Some(note) = diagram.notes.iter_mut().find(|note| note.id == *id) {
+            note.pos = pos;
+        }
+    }
 }
 
 /// Where a relationship dragged from a row's handle lands: a row is that column, a header is the
@@ -479,13 +537,15 @@ pub(super) fn drop_target(diagram: &Diagram, hit: Hit) -> Option<Endpoint> {
                 .collect();
             (!columns.is_empty()).then_some(Endpoint { table, columns })
         }
-        Hit::Edge { .. } | Hit::Empty => None,
+        Hit::Note { .. } | Hit::Edge { .. } | Hit::Empty => None,
     }
 }
 
-/// Delete `selection` from `diagram`: tables go with their relationships; a relationship on its
-/// own only when the diagram is editable (a database diagram mirrors its foreign keys).
+/// Delete `selection` from `diagram`: tables go with their relationships, notes on their own (in
+/// every diagram); a relationship on its own only when the diagram is editable (a database diagram
+/// mirrors its foreign keys).
 pub(super) fn delete_items(diagram: &mut Diagram, selection: &BTreeSet<u64>) {
+    diagram.notes.retain(|note| !selection.contains(&note.id));
     if diagram.is_editable() {
         diagram
             .relations
@@ -518,7 +578,7 @@ type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 enum DragOp {
     /// Middle-drag or Space+drag: moves the viewport.
     Pan { last: Point<Pixels> },
-    /// Moves the selected tables from where they were at the press (`origins`). `before` is the
+    /// Moves the selected tables and notes from where they were at the press (`origins`). `before` is the
     /// diagram at the press, recorded as one history entry on release; `clicked` is a table that
     /// was already selected when pressed, which becomes the only selection if the press does not
     /// move.
@@ -669,12 +729,13 @@ impl DiagramView {
         }
     }
 
-    /// The selected tables (relations share the id space and are left out).
-    pub(super) fn selected_tables(&self) -> HashSet<u64> {
+    /// The selected tables and notes (relations share the id space and are left out): what
+    /// Export → selection covers.
+    pub(super) fn selected_items(&self) -> HashSet<u64> {
         self.selection
             .iter()
             .copied()
-            .filter(|id| self.diagram.table(*id).is_some())
+            .filter(|id| self.diagram.table(*id).is_some() || self.diagram.note(*id).is_some())
             .collect()
     }
 
@@ -914,7 +975,9 @@ impl DiagramView {
         self.sizes = Rc::new(table_sizes(&self.diagram));
         let diagram = &self.diagram;
         self.selection.retain(|id| {
-            diagram.table(*id).is_some() || diagram.relations.iter().any(|r| r.id == *id)
+            diagram.table(*id).is_some()
+                || diagram.note(*id).is_some()
+                || diagram.relations.iter().any(|r| r.id == *id)
         });
         self.hover = None;
         self.revision += 1;
@@ -1104,6 +1167,48 @@ impl DiagramView {
         self.record(before, cx);
     }
 
+    /// New Note: a note with placeholder text centred on the viewport, moved down-right while
+    /// another note already sits exactly there. It is selected and its text is focused in the
+    /// panel.
+    pub(super) fn new_note(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.diagram.is_editable() || self.drag.is_some() {
+            return;
+        }
+        self.flush_panel_drafts(cx);
+        let before = (*self.diagram).clone();
+        let canvas = self.canvas_size();
+        let centre = screen_to_world(
+            self.viewport,
+            DPoint {
+                x: canvas.width / 2.0,
+                y: canvas.height / 2.0,
+            },
+        );
+        let size = DEFAULT_NOTE_SIZE;
+        let mut pos = DPoint {
+            x: centre.x - size.width / 2.0,
+            y: centre.y - size.height / 2.0,
+        };
+        while before
+            .notes
+            .iter()
+            .any(|other| (other.pos.x - pos.x).abs() < 1.0 && (other.pos.y - pos.y).abs() < 1.0)
+        {
+            pos.x += CASCADE;
+            pos.y += CASCADE;
+        }
+        let id = before.next_id();
+        Rc::make_mut(&mut self.diagram).notes.push(DiagramNote {
+            id,
+            text: t!("diagram.note_placeholder").to_string(),
+            pos,
+            size,
+        });
+        self.selection = BTreeSet::from([id]);
+        self.panel.focus_name = true;
+        self.record(before, cx);
+    }
+
     /// Delete: one item of a free diagram goes at once, more than one asks first through the
     /// shared confirm dialog. A database diagram only takes tables off, without asking.
     pub(super) fn delete_selection(&mut self, cx: &mut Context<'_, Self>) {
@@ -1145,23 +1250,19 @@ impl DiagramView {
             .iter()
             .map(|table| table.id)
             .chain(self.diagram.relations.iter().map(|relation| relation.id))
+            .chain(self.diagram.notes.iter().map(|note| note.id))
             .collect();
         cx.notify();
     }
 
-    /// Move the selected tables by `(dx, dy)` world units, as one history entry.
+    /// Move the selected tables and notes by `(dx, dy)` world units, as one history entry.
     fn nudge(&mut self, dx: f32, dy: f32, cx: &mut Context<'_, Self>) {
         if self.drag.is_some() {
             return;
         }
         let before = (*self.diagram).clone();
-        let selection = &self.selection;
-        for table in &mut Rc::make_mut(&mut self.diagram).tables {
-            if selection.contains(&table.id) {
-                table.pos.x += dx;
-                table.pos.y += dy;
-            }
-        }
+        let origins = item_origins(&before, &self.selection);
+        move_items(Rc::make_mut(&mut self.diagram), &origins, dx, dy);
         self.record(before, cx);
     }
 
@@ -1211,6 +1312,11 @@ impl DiagramView {
                     self.selection = BTreeSet::from([table]);
                     self.panel.focus_name = editable;
                 }
+                // Double-click on a note: edit its text in the panel.
+                Hit::Note { note } => {
+                    self.selection = BTreeSet::from([note]);
+                    self.panel.focus_name = editable;
+                }
                 Hit::Empty if editable => self.new_table(Some(world), cx),
                 _ => {}
             }
@@ -1238,25 +1344,22 @@ impl DiagramView {
             return;
         }
         match hit {
-            Hit::Handle { table, .. } | Hit::Row { table, .. } | Hit::Header { table } => {
+            Hit::Handle { table: item, .. }
+            | Hit::Row { table: item, .. }
+            | Hit::Header { table: item }
+            | Hit::Note { note: item } => {
                 if toggle {
-                    if !self.selection.remove(&table) {
-                        self.selection.insert(table);
+                    if !self.selection.remove(&item) {
+                        self.selection.insert(item);
                     }
                 } else {
-                    let clicked = if self.selection.contains(&table) {
-                        Some(table)
+                    let clicked = if self.selection.contains(&item) {
+                        Some(item)
                     } else {
-                        self.selection = BTreeSet::from([table]);
+                        self.selection = BTreeSet::from([item]);
                         None
                     };
-                    let origins = self
-                        .diagram
-                        .tables
-                        .iter()
-                        .filter(|table| self.selection.contains(&table.id))
-                        .map(|table| (table.id, table.pos))
-                        .collect();
+                    let origins = item_origins(&self.diagram, &self.selection);
                     self.drag = Some(DragOp::Move {
                         start: world,
                         before: (*self.diagram).clone(),
@@ -1389,15 +1492,7 @@ impl DiagramView {
             }) => {
                 *pointer = position;
                 let (dx, dy) = (world.x - start.x, world.y - start.y);
-                let diagram = Rc::make_mut(&mut self.diagram);
-                for (id, origin) in origins.iter() {
-                    if let Some(table) = diagram.tables.iter_mut().find(|table| table.id == *id) {
-                        table.pos = DPoint {
-                            x: origin.x + dx,
-                            y: origin.y + dy,
-                        };
-                    }
-                }
+                move_items(Rc::make_mut(&mut self.diagram), origins, dx, dy);
                 moved = true;
             }
             Some(DragOp::Marquee {
@@ -1409,7 +1504,7 @@ impl DiagramView {
                 *pointer = position;
                 *current = world;
                 let mut selection = base.clone();
-                selection.extend(tables_in_rect(
+                selection.extend(items_in_rect(
                     &self.diagram,
                     &self.sizes,
                     rect_from_points(*start, world),
@@ -1659,13 +1754,22 @@ impl DiagramView {
                 Box::new(cx.listener(|this, _, _, cx| this.zoom_by(ZOOM_STEP, cx))),
             ));
         if self.diagram.is_editable() {
-            bar = bar.child(ui::toolbar_separator(theme)).child(item(
-                "diagram-new-table",
-                "icons/new_table.svg",
-                "diagram.new_table",
-                true,
-                Box::new(cx.listener(|this, _, _, cx| this.new_table(None, cx))),
-            ));
+            bar = bar
+                .child(ui::toolbar_separator(theme))
+                .child(item(
+                    "diagram-new-table",
+                    "icons/new_table.svg",
+                    "diagram.new_table",
+                    true,
+                    Box::new(cx.listener(|this, _, _, cx| this.new_table(None, cx))),
+                ))
+                .child(item(
+                    "diagram-new-note",
+                    "icons/file-text.svg",
+                    "diagram.new_note",
+                    true,
+                    Box::new(cx.listener(|this, _, _, cx| this.new_note(cx))),
+                ));
         } else {
             // Needs the source connection open (and its profile still saved).
             bar = bar.child(ui::toolbar_separator(theme)).child(item(
@@ -2145,6 +2249,13 @@ fn paint_diagram(input: &PaintInput, bounds: Bounds<Pixels>, window: &mut Window
             paint_table(input, table, size, &foreign_keys, &to_px, window, cx);
         }
 
+        // Notes sit above the tables (hit-testing checks them first).
+        for note in input.diagram.notes.iter() {
+            if intersects(note_rect(note), visible) {
+                paint_note(input, note, &to_px, window, cx);
+            }
+        }
+
         if let Some((start, end, _)) = input.connect {
             let mut builder = PathBuilder::stroke(px(1.5));
             builder.move_to(to_px(start));
@@ -2172,6 +2283,60 @@ fn paint_diagram(input: &PaintInput, bounds: Bounds<Pixels>, window: &mut Window
                 hsla(theme.brand),
                 BorderStyle::Solid,
             ));
+        }
+    });
+}
+
+/// One note: its box and (from 40% zoom up) its text, one shaped line per text line, clipped to
+/// the box.
+fn paint_note(
+    input: &PaintInput,
+    note: &DiagramNote,
+    to_px: &impl Fn(DPoint) -> Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let theme = input.theme;
+    let zoom = input.viewport.zoom;
+    let top_left = to_px(note.pos);
+    let box_bounds = Bounds {
+        origin: top_left,
+        size: gpui::size(px(note.size.width * zoom), px(note.size.height * zoom)),
+    };
+    let selected = input.selection.contains(&note.id);
+    let radius = px((4.0 * zoom).min(6.0));
+    window.paint_quad(quad(
+        box_bounds,
+        radius,
+        hsla(theme.note_bg),
+        px(if selected { 2.0 } else { 1.0 }),
+        hsla(if selected { theme.brand } else { theme.border }),
+        BorderStyle::Solid,
+    ));
+    if zoom < LOD_ZOOM {
+        return;
+    }
+    let padding = px(TEXT_PADDING * zoom);
+    let line_height = px(ROW_HEIGHT * zoom);
+    let bottom = top_left.y + box_bounds.size.height;
+    window.with_content_mask(Some(ContentMask { bounds: box_bounds }), |window| {
+        for (index, text) in note.text.split('\n').enumerate() {
+            let top = top_left.y + px(TEXT_PADDING / 2.0 * zoom) + line_height * index as f32;
+            if top >= bottom {
+                break;
+            }
+            if text.is_empty() {
+                continue;
+            }
+            let line = shape_text(text, FONT_SIZE * zoom, theme.text, false, window);
+            let _ = line.paint(
+                point(top_left.x + padding, top),
+                line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
         }
     });
 }
@@ -2583,7 +2748,78 @@ mod tests {
     fn diagram_marquee_selects_touched_tables() {
         let (diagram, sizes, _) = fixture();
         let rect = rect_from_points(DPoint { x: 410.0, y: 5.0 }, DPoint { x: 300.0, y: -50.0 });
-        assert_eq!(tables_in_rect(&diagram, &sizes, rect), vec![2]);
+        assert_eq!(items_in_rect(&diagram, &sizes, rect), vec![2]);
+    }
+
+    fn note(id: u64, x: f32, y: f32) -> DiagramNote {
+        DiagramNote {
+            id,
+            text: "first\nsecond".into(),
+            pos: DPoint { x, y },
+            size: DEFAULT_NOTE_SIZE,
+        }
+    }
+
+    #[test]
+    fn diagram_hit_test_finds_notes_above_tables() {
+        let (mut diagram, sizes, edges) = fixture();
+        // Note 5 overlaps table 1's header; note 6 stands alone.
+        diagram.notes = vec![note(5, 10.0, 5.0), note(6, 0.0, 600.0)];
+        let index = GridIndex::build(&diagram, &sizes, &edges);
+        let hit =
+            |x: f32, y: f32| hit_test(&diagram, &sizes, &edges, &index, DPoint { x, y }, 1.0, true);
+        assert_eq!(hit(20.0, 10.0), Hit::Note { note: 5 });
+        assert_eq!(hit(100.0, 650.0), Hit::Note { note: 6 });
+        assert_eq!(hit(5.0, 2.0), Hit::Header { table: 1 });
+        // A note is never a relationship's drop target.
+        assert_eq!(drop_target(&diagram, Hit::Note { note: 5 }), None);
+        // The marquee picks notes up too.
+        let rect = rect_from_points(DPoint { x: 50.0, y: 590.0 }, DPoint { x: 60.0, y: 610.0 });
+        assert_eq!(items_in_rect(&diagram, &sizes, rect), vec![6]);
+    }
+
+    #[test]
+    fn diagram_moving_a_note_is_one_history_entry() {
+        let (mut diagram, _, _) = fixture();
+        diagram.notes = vec![note(5, 10.0, 600.0)];
+        let original = diagram.clone();
+        let mut history = History::new();
+        // A drag: every pointer move re-applies the offset from the press, then one record.
+        let selection = BTreeSet::from([5, 2]);
+        let origins = item_origins(&diagram, &selection);
+        for step in 1..=5 {
+            move_items(&mut diagram, &origins, step as f32 * 10.0, 3.0);
+        }
+        history.record(original.clone());
+        assert_eq!(diagram.notes[0].pos, DPoint { x: 60.0, y: 603.0 });
+        assert_eq!(diagram.tables[1].pos, DPoint { x: 450.0, y: 3.0 });
+        assert_eq!(history.undo(diagram).as_ref(), Some(&original));
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn diagram_deleting_a_note_is_one_history_entry() {
+        for origin in [
+            Origin::Free,
+            Origin::Database {
+                profile_id: "p".into(),
+                database: "db".into(),
+                schema: None,
+            },
+        ] {
+            let (mut diagram, _, _) = fixture();
+            diagram.origin = origin;
+            diagram.notes = vec![note(5, 0.0, 600.0), note(6, 300.0, 600.0)];
+            let original = diagram.clone();
+            let mut history = History::new();
+            delete_items(&mut diagram, &BTreeSet::from([5]));
+            history.record(original.clone());
+            assert_eq!(diagram.notes.len(), 1);
+            assert_eq!(diagram.notes[0].id, 6);
+            assert_eq!(diagram.tables.len(), 2);
+            assert_eq!(history.undo(diagram).as_ref(), Some(&original));
+            assert!(!history.can_undo());
+        }
     }
 
     #[test]

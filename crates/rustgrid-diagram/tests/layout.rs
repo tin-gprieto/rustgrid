@@ -3,8 +3,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use rustgrid_diagram::{
-    Diagram, DiagramColumn, DiagramTable, Endpoint, LayoutOptions, Origin, Point, Rect, Relation,
-    Size, layout, place_right_of,
+    Diagram, DiagramColumn, DiagramNote, DiagramTable, Endpoint, LayoutOptions, Origin, Point,
+    Rect, Relation, Size, layout, place_right_of,
 };
 
 fn table(id: u64, name: &str, columns: usize) -> DiagramTable {
@@ -225,4 +225,29 @@ fn place_right_of_keeps_the_existing_tables() {
     }
     let (a, b) = (rect(&diagram, &sizes, 30), rect(&diagram, &sizes, 31));
     assert!(a.origin.x + a.size.width < b.origin.x);
+}
+
+#[test]
+fn layout_leaves_notes_where_they_are() {
+    let mut diagram = sample();
+    let note = DiagramNote {
+        id: 99,
+        text: "keep\nme".into(),
+        pos: Point {
+            x: -500.0,
+            y: 777.0,
+        },
+        size: Size {
+            width: 200.0,
+            height: 100.0,
+        },
+    };
+    diagram.notes.push(note.clone());
+    let sizes = sizes(&diagram);
+    let mut without = sample();
+    layout(&mut diagram, &sizes, &LayoutOptions::default());
+    layout(&mut without, &sizes, &LayoutOptions::default());
+    assert_eq!(diagram.notes, vec![note]);
+    // The tables are laid out exactly as without the note.
+    assert_eq!(positions(&diagram), positions(&without));
 }

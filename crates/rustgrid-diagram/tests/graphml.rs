@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use rustgrid_diagram::graphml::{self, MAX_FILE_BYTES, ReadWarning};
 use rustgrid_diagram::{
-    Cardinality, Diagram, DiagramColumn, DiagramTable, Endpoint, Error, Origin, Point, Relation,
-    Routes,
+    Cardinality, Diagram, DiagramColumn, DiagramNote, DiagramTable, Endpoint, Error, Origin, Point,
+    Relation, Routes, Size,
 };
 
 fn column(name: &str, data_type: &str, primary_key: bool, not_null: bool) -> DiagramColumn {
@@ -358,17 +358,116 @@ fn yed_sql_style_attribute_lines_parse_into_columns() {
         ]
     );
 
-    // Until notes are modelled, a yEd note reads as a table whose name is one line.
-    assert_eq!(diagram.tables.len(), 3);
-    assert!(
-        diagram.tables[2]
-            .name
-            .starts_with("Open questions: - Who approves")
+    // The yEd note reads as a note, keeping its lines (a tab becomes a space).
+    assert_eq!(diagram.tables.len(), 2);
+    assert_eq!(diagram.notes.len(), 1);
+    let note = &diagram.notes[0];
+    assert_eq!(
+        note.text,
+        "Open questions:\n- Who approves a step?\n - Reminder cadence\n\nExport to the API"
+    );
+    assert_eq!(note.pos, Point { x: 700.0, y: 60.0 });
+    assert_eq!(
+        note.size,
+        Size {
+            width: 220.0,
+            height: 140.0
+        }
     );
 
     assert_eq!(diagram.relations.len(), 1);
     assert_eq!(diagram.relations[0].from.table, step.id);
     assert_eq!(diagram.relations[0].to.table, process.id);
+}
+
+fn with_notes() -> Diagram {
+    let mut diagram = sample(Origin::Free);
+    diagram.notes = vec![
+        DiagramNote {
+            id: 7,
+            text: "First line & <more>\n  indented\n\nafter a blank line".into(),
+            pos: Point { x: -20.5, y: 300.0 },
+            size: Size {
+                width: 240.0,
+                height: 120.5,
+            },
+        },
+        DiagramNote {
+            id: 8,
+            text: String::new(),
+            pos: Point { x: 0.0, y: 0.0 },
+            size: Size {
+                width: 200.0,
+                height: 100.0,
+            },
+        },
+    ];
+    diagram
+}
+
+#[test]
+fn notes_round_trip_with_their_multi_line_text() {
+    let diagram = with_notes();
+    let xml = graphml::write(&diagram, None);
+    let read = graphml::read(&xml).unwrap();
+    assert!(read.warnings.is_empty());
+    assert_eq!(read.diagram, diagram);
+    assert_eq!(read.diagram.notes[0].text, diagram.notes[0].text);
+}
+
+#[test]
+fn notes_are_written_as_yed_uml_notes() {
+    let xml = graphml::write(&with_notes(), None);
+    assert_eq!(xml.matches("<y:UMLNoteNode>").count(), 2);
+    assert!(xml.contains("<data key=\"rg.node.kind\">note</data>"));
+    assert!(xml.contains("First line &amp; &lt;more&gt;\n  indented"));
+    // Tables stay entity boxes.
+    assert_eq!(
+        xml.matches("configuration=\"com.yworks.entityRelationship.big_entity\"")
+            .count(),
+        3
+    );
+
+    // Without the RustGrid note keys (another tool re-saved the file), the yEd note still reads
+    // as a note, with its label text.
+    let stripped = xml
+        .replace("rg.node.", "other.node.")
+        .replace("rg.note.", "other.note.");
+    let read = graphml::read(&stripped).unwrap();
+    assert_eq!(read.diagram.notes[0].text, with_notes().notes[0].text);
+    assert_eq!(read.diagram.notes.len(), 2);
+    assert_eq!(read.diagram.tables.len(), 3);
+    assert_eq!(read.diagram.notes[1].size.width, 200.0);
+}
+
+const NOTE_EDGE: &str = r#"<?xml version="1.0"?>
+<graphml xmlns="http://graphml.graphdrawing.org/xmlns" xmlns:y="http://www.yworks.com/xml/graphml">
+  <key for="node" id="d6" yfiles.type="nodegraphics"/>
+  <graph id="G" edgedefault="directed">
+    <node id="a"><data key="d6"><y:GenericNode configuration="com.yworks.entityRelationship.big_entity">
+      <y:Geometry height="60" width="100" x="0" y="0"/>
+      <y:NodeLabel configuration="com.yworks.entityRelationship.label.name">alpha</y:NodeLabel>
+    </y:GenericNode></data></node>
+    <node id="b"><data key="d6"><y:UMLNoteNode>
+      <y:Geometry height="50" width="90" x="300" y="0"/>
+      <y:NodeLabel xml:space="preserve">remember
+this</y:NodeLabel>
+    </y:UMLNoteNode></data></node>
+    <edge id="e1" source="a" target="b"/>
+  </graph>
+</graphml>"#;
+
+#[test]
+fn edges_touching_a_note_are_dropped_with_a_warning() {
+    let read = graphml::read(NOTE_EDGE).unwrap();
+    assert_eq!(read.diagram.tables.len(), 1);
+    assert_eq!(read.diagram.notes.len(), 1);
+    assert_eq!(read.diagram.notes[0].text, "remember\nthis");
+    assert!(read.diagram.relations.is_empty());
+    assert_eq!(
+        read.warnings,
+        vec![ReadWarning::NoteEdge { edge: "e1".into() }]
+    );
 }
 
 #[test]
@@ -399,12 +498,34 @@ fn yed_sample_from_env_reads_cleanly() {
     assert!(!read.diagram.relations.is_empty());
     let columns: usize = read.diagram.tables.iter().map(|t| t.columns.len()).sum();
     eprintln!(
-        "{} tables, {} columns, {} relations, {} warnings",
+        "{} tables, {} notes, {} columns, {} relations, {} warnings",
         read.diagram.tables.len(),
+        read.diagram.notes.len(),
         columns,
         read.diagram.relations.len(),
         read.warnings.len()
     );
+    // Optional expectations for the sample, so the file's contents never enter the repository.
+    let expect = |name: &str, actual: usize| {
+        if let Some(expected) = std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            assert_eq!(actual, expected, "{name}");
+        }
+    };
+    expect("RUSTGRID_YED_SAMPLE_TABLES", read.diagram.tables.len());
+    expect("RUSTGRID_YED_SAMPLE_NOTES", read.diagram.notes.len());
+    expect(
+        "RUSTGRID_YED_SAMPLE_RELATIONS",
+        read.diagram.relations.len(),
+    );
+    // A round trip keeps every note's text.
+    let again = graphml::read(&graphml::write(&read.diagram, None)).unwrap();
+    assert_eq!(again.diagram.notes, read.diagram.notes);
+    for note in &read.diagram.notes {
+        eprintln!("note: {} line(s)", note.text.lines().count());
+    }
     for table in &read.diagram.tables {
         eprintln!("table {:?}", table.name);
         for column in table.columns.iter().take(4) {

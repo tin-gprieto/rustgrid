@@ -1,5 +1,5 @@
 //! SVG rendering of a diagram (R19): table boxes with a header and column rows (PK marked),
-//! relationship polylines and crow's-foot ends. Colours come from the caller (the app's theme).
+//! relationship polylines and crow's-foot ends, and notes (one `<text>` per line). Colours come from the caller (the app's theme).
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -7,7 +7,7 @@ use std::io;
 use quick_xml::Writer;
 use quick_xml::events::BytesText;
 
-use crate::model::{Cardinality, Diagram, DiagramTable, Point, Relation, Size};
+use crate::model::{Cardinality, Diagram, DiagramNote, DiagramTable, Point, Relation, Size};
 use crate::route::{RouteOptions, Routes, straight};
 
 /// Colours, as any SVG colour string (`#rrggbb`).
@@ -21,6 +21,8 @@ pub struct SvgColors {
     pub muted_text: String,
     pub primary_key: String,
     pub edge: String,
+    /// A note's background (its text and border use `text` / `border`).
+    pub note_fill: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +56,7 @@ impl Default for SvgStyle {
                 muted_text: "#71717a".into(),
                 primary_key: "#d97706".into(),
                 edge: "#71717a".into(),
+                note_fill: "#fef9c3".into(),
             },
             background: Some("#ffffff".into()),
             font: SvgFont {
@@ -73,9 +76,11 @@ const CORNER: f32 = 4.0;
 /// Crow's-foot geometry: how far from the box the foot reaches, and its half spread.
 const FOOT_LENGTH: f32 = 12.0;
 const FOOT_SPREAD: f32 = 6.0;
+/// A note's text inset and line height, as multiples of the font size.
+const NOTE_LINE: f32 = 1.4;
 
-/// Renders the diagram as a standalone SVG document. With `only`, just those tables and the
-/// relationships between two of them are drawn (Export → selection). A relationship missing
+/// Renders the diagram as a standalone SVG document. With `only`, just those tables and notes and
+/// the relationships between two of the tables are drawn (Export → selection). A relationship missing
 /// from `routes` is drawn straight between its ports.
 pub fn to_svg(
     diagram: &Diagram,
@@ -86,6 +91,7 @@ pub fn to_svg(
 ) -> String {
     let included = |id: u64| only.is_none_or(|only| only.contains(&id));
     let tables: Vec<&DiagramTable> = diagram.tables.iter().filter(|t| included(t.id)).collect();
+    let notes: Vec<&DiagramNote> = diagram.notes.iter().filter(|n| included(n.id)).collect();
     let routing = RouteOptions {
         header_height: style.header_height,
         row_height: style.row_height,
@@ -113,6 +119,13 @@ pub fn to_svg(
         corners.push(Point {
             x: table.pos.x + s.width,
             y: table.pos.y + s.height,
+        });
+    }
+    for note in &notes {
+        corners.push(note.pos);
+        corners.push(Point {
+            x: note.pos.x + note.size.width,
+            y: note.pos.y + note.size.height,
         });
     }
     corners.extend(edges.iter().flat_map(|(_, points)| points.iter().copied()));
@@ -162,6 +175,10 @@ pub fn to_svg(
                 }
                 for (relation, points) in &edges {
                     write_edge(w, relation, points, style)?;
+                }
+                // Notes are drawn above the tables and edges, as on the canvas.
+                for note in &notes {
+                    write_note(w, note, style)?;
                 }
                 Ok(())
             })?;
@@ -315,6 +332,68 @@ fn write_table(
                     &column.data_type,
                 )?;
             }
+            Ok(())
+        })?;
+    Ok(())
+}
+
+/// A note: its box, then one `<text>` per non-empty line, clipped to the box.
+fn write_note(w: &mut XmlWriter, note: &DiagramNote, style: &SvgStyle) -> io::Result<()> {
+    let colors = &style.colors;
+    let Point { x, y } = note.pos;
+    let Size { width, height } = note.size;
+    let clip = format!("note-clip-{}", note.id);
+    w.create_element("g")
+        .with_attribute(("class", "note-box"))
+        .write_inner_content(|w| {
+            w.create_element("clipPath")
+                .with_attribute(("id", clip.as_str()))
+                .write_inner_content(|w| {
+                    w.create_element("rect")
+                        .with_attributes([
+                            ("x", num(x).as_str()),
+                            ("y", num(y).as_str()),
+                            ("width", num(width).as_str()),
+                            ("height", num(height).as_str()),
+                        ])
+                        .write_empty()?;
+                    Ok(())
+                })?;
+            w.create_element("rect")
+                .with_attributes([
+                    ("class", "note"),
+                    ("x", num(x).as_str()),
+                    ("y", num(y).as_str()),
+                    ("width", num(width).as_str()),
+                    ("height", num(height).as_str()),
+                    ("rx", num(CORNER).as_str()),
+                    ("fill", colors.note_fill.as_str()),
+                    ("stroke", colors.border.as_str()),
+                ])
+                .write_empty()?;
+            let line_height = style.font.size * NOTE_LINE;
+            let clip_url = format!("url(#{clip})");
+            w.create_element("g")
+                .with_attribute(("clip-path", clip_url.as_str()))
+                .write_inner_content(|w| {
+                    for (index, line) in note.text.split('\n').enumerate() {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let line_y = y + TEXT_INSET + line_height * (index as f32 + 0.5);
+                        w.create_element("text")
+                            .with_attributes([
+                                ("class", "note-text"),
+                                ("x", num(x + TEXT_INSET).as_str()),
+                                ("y", num(line_y).as_str()),
+                                ("dominant-baseline", "central"),
+                                ("fill", colors.text.as_str()),
+                                ("xml:space", "preserve"),
+                            ])
+                            .write_text_content(BytesText::new(line))?;
+                    }
+                    Ok(())
+                })?;
             Ok(())
         })?;
     Ok(())
