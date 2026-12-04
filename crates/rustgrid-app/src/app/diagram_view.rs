@@ -1985,7 +1985,15 @@ fn hsla(color: u32) -> Hsla {
     rgb(color).into()
 }
 
+/// `shape_line` refuses newlines (a debug assertion), so every control character becomes a space.
+fn shapeable_text(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
 fn shape_text(text: &str, size: f32, color: u32, bold: bool, window: &Window) -> ShapedLine {
+    let text = shapeable_text(text);
     let mut font = window.text_style().font();
     if bold {
         font.weight = FontWeight::BOLD;
@@ -2000,7 +2008,7 @@ fn shape_text(text: &str, size: f32, color: u32, bold: bool, window: &Window) ->
     };
     window
         .text_system()
-        .shape_line(SharedString::from(text.to_string()), px(size), &[run], None)
+        .shape_line(SharedString::from(text), px(size), &[run], None)
 }
 
 /// The crow's-foot mark at an edge end: `tip` is the port on the box, `next` the following route
@@ -2356,6 +2364,13 @@ mod tests {
 
     fn close(a: DPoint, b: DPoint) -> bool {
         (a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3
+    }
+
+    #[test]
+    fn diagram_shaped_text_is_one_line() {
+        assert_eq!(shapeable_text("plain"), "plain");
+        assert_eq!(shapeable_text("a\nb\r\nc\td\u{7}"), "a b  c d ");
+        assert!(!shapeable_text("x\ny\u{85}").chars().any(char::is_control));
     }
 
     #[test]

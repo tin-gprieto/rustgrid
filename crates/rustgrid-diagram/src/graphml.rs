@@ -530,29 +530,76 @@ fn decode_list(text: &str) -> Vec<String> {
     text.split('\n').map(unescape).collect()
 }
 
-/// The yEd fallback for an attributes label: one `name: type` per line, `[PK]` on a key column.
+/// The yEd fallback for an attributes label, one column per line. A line is either
+/// `name: type [PK]` or SQL-style free text (`id INT PK AI`, `flag SMALL INT NOT NULL DEFAULT 0`):
+/// the first token is the name, a standalone `PK` makes it a primary key (and NOT NULL), `NOT
+/// NULL` sets NOT NULL, and every other token stays in the type text, in order. Surrounding
+/// whitespace and a trailing comma are dropped; empty lines are skipped.
 fn parse_label_columns(text: &str) -> Vec<DiagramColumn> {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let (rest, primary_key) = match line.strip_suffix("[PK]") {
-                Some(rest) => (rest.trim_end(), true),
-                None => (line, false),
-            };
-            let (name, data_type) = rest
-                .split_once(':')
-                .map_or((rest, ""), |(name, data_type)| {
-                    (name.trim(), data_type.trim())
-                });
-            DiagramColumn {
-                name: name.to_string(),
-                data_type: data_type.to_string(),
-                primary_key,
-                not_null: false,
-            }
-        })
-        .collect()
+    text.lines().filter_map(parse_label_column).collect()
+}
+
+fn parse_label_column(line: &str) -> Option<DiagramColumn> {
+    let line = line.trim();
+    let line = line.strip_suffix(',').unwrap_or(line).trim_end();
+    if line.is_empty() {
+        return None;
+    }
+    // `name: type`: a colon ends the first token (a colon further on, e.g. in a default, does not).
+    let colon_form = line
+        .split_once(':')
+        .is_some_and(|(name, _)| !name.trim().contains(char::is_whitespace));
+    if colon_form {
+        let (rest, primary_key) = match line.strip_suffix("[PK]") {
+            Some(rest) => (rest.trim_end(), true),
+            None => (line, false),
+        };
+        let (name, data_type) = rest
+            .split_once(':')
+            .map_or((rest, ""), |(name, data_type)| {
+                (name.trim(), data_type.trim())
+            });
+        return Some(DiagramColumn {
+            name: name.to_string(),
+            data_type: data_type.to_string(),
+            primary_key,
+            not_null: false,
+        });
+    }
+
+    let mut tokens = line.split_whitespace().peekable();
+    let name = tokens.next()?.to_string();
+    let (mut primary_key, mut not_null) = (false, false);
+    let mut kept = Vec::new();
+    while let Some(token) = tokens.next() {
+        if token.eq_ignore_ascii_case("PK") {
+            primary_key = true;
+        } else if token.eq_ignore_ascii_case("NOT")
+            && tokens
+                .peek()
+                .is_some_and(|next| next.eq_ignore_ascii_case("NULL"))
+        {
+            tokens.next();
+            not_null = true;
+        } else {
+            kept.push(token);
+        }
+    }
+    Some(DiagramColumn {
+        name,
+        data_type: kept.join(" "),
+        primary_key,
+        not_null: not_null || primary_key,
+    })
+}
+
+/// One line of display text: control characters (newlines included) become spaces, runs of
+/// whitespace collapse to one space, and the ends are trimmed.
+fn sanitise(text: &str) -> String {
+    text.split(|ch: char| ch.is_whitespace() || ch.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -722,7 +769,10 @@ pub fn read(input: &str) -> Result<ReadResult> {
 
     let graph_data = data_map(graph, &keys);
     let mut diagram = Diagram::new(
-        graph_data.get(K_DIAGRAM_NAME).copied().unwrap_or_default(),
+        graph_data
+            .get(K_DIAGRAM_NAME)
+            .map(|name| sanitise(name))
+            .unwrap_or_default(),
         read_origin(&graph_data),
     );
 
@@ -757,7 +807,10 @@ pub fn read(input: &str) -> Result<ReadResult> {
     let mut table_of: HashMap<&str, u64> = HashMap::new();
     for (node, id) in nodes.iter().zip(node_ids) {
         let id = id.unwrap_or_else(|| ids.next());
-        let (table, positioned) = read_table(node, &keys, id);
+        let (table, positioned) = match NodeKind::of(node) {
+            // Notes are not modelled yet: a note reads as a table named by its (one-line) text.
+            NodeKind::Table | NodeKind::Note => read_table(node, &keys, id),
+        };
         needs_layout |= !positioned;
         table_of.insert(node.attr("id").unwrap_or_default(), id);
         diagram.tables.push(table);
@@ -825,7 +878,23 @@ fn read_origin(data: &HashMap<&str, &str>) -> Origin {
     }
 }
 
-/// The table and whether the file gave it a position.
+/// What a `<node>` is drawn as: yEd's `y:UMLNoteNode` is a free-text note, anything else a table.
+enum NodeKind {
+    Table,
+    Note,
+}
+
+impl NodeKind {
+    fn of(node: &Element) -> Self {
+        if node.find("UMLNoteNode").is_some() {
+            NodeKind::Note
+        } else {
+            NodeKind::Table
+        }
+    }
+}
+
+/// The table and whether the file gave it a position. Names and types are sanitised to one line.
 fn read_table(node: &Element, keys: &HashMap<&str, &str>, id: u64) -> (DiagramTable, bool) {
     let data = data_map(node, keys);
     let mut labels = Vec::new();
@@ -848,12 +917,17 @@ fn read_table(node: &Element, keys: &HashMap<&str, &str>, id: u64) -> (DiagramTa
                 .map(|label| label.text.trim().to_string())
         })
         .unwrap_or_else(|| node.attr("id").unwrap_or_default().to_string());
-    let columns = match data.get(K_TABLE_COLUMNS) {
+    let name = sanitise(&name);
+    let mut columns = match data.get(K_TABLE_COLUMNS) {
         Some(columns) => decode_columns(columns),
         None => label(LABEL_ATTRIBUTES)
             .map(parse_label_columns)
             .unwrap_or_default(),
     };
+    for column in &mut columns {
+        column.name = sanitise(&column.name);
+        column.data_type = sanitise(&column.data_type);
+    }
 
     let number = |value: Option<&str>| value.and_then(|value| value.trim().parse::<f32>().ok());
     let rg_pos = number(data.get(K_TABLE_X).copied()).zip(number(data.get(K_TABLE_Y).copied()));
@@ -866,7 +940,7 @@ fn read_table(node: &Element, keys: &HashMap<&str, &str>, id: u64) -> (DiagramTa
     let table = DiagramTable {
         id,
         name,
-        schema: data.get(K_TABLE_SCHEMA).map(|schema| schema.to_string()),
+        schema: data.get(K_TABLE_SCHEMA).map(|schema| sanitise(schema)),
         columns,
         pos: pos.map_or(Point::default(), |(x, y)| Point { x, y }),
     };
@@ -883,12 +957,17 @@ fn read_relation(
     let data = data_map(edge, keys);
     let list = |key| {
         data.get(key)
-            .map(|text| decode_list(text))
+            .map(|text| {
+                decode_list(text)
+                    .iter()
+                    .map(|item| sanitise(item))
+                    .collect()
+            })
             .unwrap_or_default()
     };
     let name = data
         .get(K_RELATION_NAME)
-        .map(|name| name.to_string())
+        .map(|name| sanitise(name))
         .unwrap_or_default();
     let (cardinality, from, to) = match data.get(K_RELATION_CARDINALITY) {
         Some(cardinality) => (parse_cardinality(cardinality), source, target),
@@ -924,5 +1003,102 @@ fn cardinality_from_arrows(edge: &Element, source: u64, target: u64) -> (Cardina
         (Some(true), Some(true)) => (Cardinality::ManyToMany, source, target),
         (Some(false), Some(true)) => (Cardinality::OneToMany, target, source),
         _ => (Cardinality::OneToMany, source, target),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn col(name: &str, data_type: &str, primary_key: bool, not_null: bool) -> DiagramColumn {
+        DiagramColumn {
+            name: name.into(),
+            data_type: data_type.into(),
+            primary_key,
+            not_null,
+        }
+    }
+
+    fn one(line: &str) -> Vec<DiagramColumn> {
+        parse_label_columns(line)
+    }
+
+    #[test]
+    fn sql_style_attribute_lines() {
+        let cases = [
+            ("order_id INT PK AI", col("order_id", "INT AI", true, true)),
+            (
+                "label VARCHAR( 90 )",
+                col("label", "VARCHAR( 90 )", false, false),
+            ),
+            (
+                "step_kind INT [ Draft | Final ]",
+                col("step_kind", "INT [ Draft | Final ]", false, false),
+            ),
+            ("NOTES", col("NOTES", "", false, false)),
+            (
+                "shipment_line_id PK AI",
+                col("shipment_line_id", "AI", true, true),
+            ),
+            (
+                "is_urgent SMALL INT NOT NULL DEFAULT 0",
+                col("is_urgent", "SMALL INT DEFAULT 0", false, true),
+            ),
+            (
+                "customerRef INT NOT NULL ( customer_profile )",
+                col("customerRef", "INT ( customer_profile )", false, true),
+            ),
+            (
+                "region_id INT NULL",
+                col("region_id", "INT NULL", false, false),
+            ),
+            (
+                "batch_no bigint NOT NULL AI,",
+                col("batch_no", "bigint AI", false, true),
+            ),
+            (
+                "\tremarks varchar(150) NULL,",
+                col("remarks", "varchar(150) NULL", false, false),
+            ),
+            (
+                "invoice_history_id PL AI",
+                col("invoice_history_id", "PL AI", false, false),
+            ),
+            (
+                "payment_log_id PL",
+                col("payment_log_id", "PL", false, false),
+            ),
+            ("warehouse_id", col("warehouse_id", "", false, false)),
+            ("id int pk not null", col("id", "int", true, true)),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(one(line), vec![expected], "{line:?}");
+        }
+        assert!(one("").is_empty());
+        assert!(one("  ,  ").is_empty());
+    }
+
+    #[test]
+    fn colon_form_still_parses() {
+        assert_eq!(
+            parse_label_columns("id: integer [PK]\r\n\r\nname: varchar(80)\ntotal:decimal(10,2)"),
+            vec![
+                col("id", "integer", true, false),
+                col("name", "varchar(80)", false, false),
+                col("total", "decimal(10,2)", false, false),
+            ]
+        );
+        // A colon inside a SQL-style line (a default) does not switch forms.
+        assert_eq!(
+            one("starts_at TIME DEFAULT '08:00'"),
+            vec![col("starts_at", "TIME DEFAULT '08:00'", false, false)]
+        );
+    }
+
+    #[test]
+    fn sanitise_collapses_control_characters_and_whitespace() {
+        assert_eq!(sanitise("  a\nb\r\n\tc\u{7}d  "), "a b c d");
+        assert_eq!(sanitise("\n\n"), "");
+        assert_eq!(sanitise("plain"), "plain");
     }
 }
