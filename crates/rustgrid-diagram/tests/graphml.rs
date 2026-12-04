@@ -44,8 +44,8 @@ fn sample(origin: Origin) -> Diagram {
             columns: vec![
                 column("id", "integer", true, true),
                 column("region", "int", true, true),
-                column("na\tme", "varchar(80)", false, false),
-                column(" spaced \\ name\nline ", "text <&>", false, true),
+                column("na me", "varchar(80)", false, false),
+                column("spaced \\ name", "text <&>", false, true),
             ],
             pos: Point { x: 12.25, y: -40.5 },
         },
@@ -300,4 +300,118 @@ fn files_over_the_limit_are_refused() {
         graphml::check_file_size(MAX_FILE_BYTES + 1),
         Err(Error::TooLarge { .. })
     ));
+}
+
+fn assert_single_line(diagram: &Diagram) {
+    let clean = |text: &str| {
+        !text.chars().any(char::is_control) && text.trim() == text && !text.contains("  ")
+    };
+    for table in &diagram.tables {
+        assert!(clean(&table.name), "table name {:?}", table.name);
+        for column in &table.columns {
+            assert!(clean(&column.name), "column name {:?}", column.name);
+            assert!(
+                clean(&column.data_type),
+                "column type {:?}",
+                column.data_type
+            );
+        }
+    }
+}
+
+#[test]
+fn yed_sql_style_attribute_lines_parse_into_columns() {
+    let read = graphml::read(include_str!("fixtures/yed_sql_attributes.graphml")).unwrap();
+    assert!(read.warnings.is_empty());
+    let diagram = read.diagram;
+    assert_single_line(&diagram);
+
+    let process = &diagram.tables[0];
+    assert_eq!(process.name, "enrolment_process");
+    assert_eq!(
+        process.columns,
+        vec![
+            column("enrolment_process_id", "INT AI", true, true),
+            column("title", "VARCHAR( 120 )", false, false),
+            column("kind", "INT [ Open | Closed ]", false, false),
+            column("is_active", "SMALL INT DEFAULT 1", false, true),
+            column("owner_id", "bigint AI", false, true),
+            column("summary", "varchar(200) NULL", false, false),
+            column("REVIEW", "", false, false),
+        ]
+    );
+
+    let step = &diagram.tables[1];
+    assert_eq!(step.name, "enrolment_step");
+    assert_eq!(
+        step.columns,
+        vec![
+            column("enrolment_step_id", "AI", true, true),
+            column(
+                "enrolment_process_id",
+                "INT ( enrolment_process )",
+                false,
+                true
+            ),
+            column("step_order", "int null", false, false),
+            column("audit_ref", "PL", false, false),
+        ]
+    );
+
+    // Until notes are modelled, a yEd note reads as a table whose name is one line.
+    assert_eq!(diagram.tables.len(), 3);
+    assert!(
+        diagram.tables[2]
+            .name
+            .starts_with("Open questions: - Who approves")
+    );
+
+    assert_eq!(diagram.relations.len(), 1);
+    assert_eq!(diagram.relations[0].from.table, step.id);
+    assert_eq!(diagram.relations[0].to.table, process.id);
+}
+
+#[test]
+fn control_characters_in_rustgrid_data_are_sanitised() {
+    let mut diagram = sample(Origin::Free);
+    diagram.tables[0].name = "multi\nline\r\n  name ".into();
+    diagram.tables[0].columns[0].name = "\tid\r".into();
+    diagram.tables[0].columns[0].data_type = "big\nint".into();
+    let read = graphml::read(&graphml::write(&diagram, None)).unwrap();
+    assert_single_line(&read.diagram);
+    let table = &read.diagram.tables[0];
+    assert_eq!(table.name, "multi line name");
+    assert_eq!(table.columns[0].name, "id");
+    assert_eq!(table.columns[0].data_type, "big int");
+}
+
+/// Reads a real yEd file named by `RUSTGRID_YED_SAMPLE` (not part of the repository).
+#[test]
+#[ignore]
+fn yed_sample_from_env_reads_cleanly() {
+    let Ok(path) = std::env::var("RUSTGRID_YED_SAMPLE") else {
+        eprintln!("RUSTGRID_YED_SAMPLE is not set; skipping");
+        return;
+    };
+    let text = std::fs::read_to_string(&path).unwrap();
+    let read = graphml::read(&text).unwrap();
+    assert_single_line(&read.diagram);
+    assert!(!read.diagram.relations.is_empty());
+    let columns: usize = read.diagram.tables.iter().map(|t| t.columns.len()).sum();
+    eprintln!(
+        "{} tables, {} columns, {} relations, {} warnings",
+        read.diagram.tables.len(),
+        columns,
+        read.diagram.relations.len(),
+        read.warnings.len()
+    );
+    for table in &read.diagram.tables {
+        eprintln!("table {:?}", table.name);
+        for column in table.columns.iter().take(4) {
+            eprintln!(
+                "  {:?} {:?} pk={} nn={}",
+                column.name, column.data_type, column.primary_key, column.not_null
+            );
+        }
+    }
 }
