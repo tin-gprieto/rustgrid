@@ -70,11 +70,31 @@ The **property panel** on the right edits the selected item:
 
 A text field is committed on Enter or when it loses focus. Every committed change is one undo step.
 
+### Notes
+
+A **note** is a free-text box with several lines of text, a position and a size. Notes never take
+part in relationships: they have no row handles and are not a drop target.
+
+- **New Note** (toolbar, free diagrams) adds a note (200 × 100) with placeholder text at the centre
+  of the view; it is selected and its text is focused in the panel.
+- Notes are drawn above the tables, so a click on a note that overlaps a table hits the note. They
+  are selected, Ctrl/Cmd+clicked, rubber-band selected, dragged, nudged and deleted like tables,
+  each change one undo step. Their text is clipped to the box; below 40% zoom only the box is
+  drawn.
+- In a free diagram the **property panel** edits a selected note's text in a multi-line editor
+  (Enter adds a line); it is committed when the editor loses focus, as one undo step.
+  Double-clicking a note focuses that editor.
+- **Auto-layout** never moves a note, and edges are routed around notes as around tables.
+- Database diagrams keep their notes; there they can be moved and deleted, but not added or
+  edited.
+- yEd's UML notes (`y:UMLNoteNode`) open as notes. An edge to or from a note is skipped, with a
+  warning in the tab's banner.
+
 ### Database diagrams
 
 The panel is not shown and the tables cannot be edited. **Add/Remove Tables** (enabled while the
 source connection is open) reopens the wizard on the diagram's tables; **Delete** takes the
-selected tables off the diagram.
+selected tables (and notes) off the diagram.
 
 ## Saving and exporting
 
@@ -89,7 +109,8 @@ unsaved changes asks first.
 - **PNG** — at 1×, 2× or 3×. An image over 16 384 px on a side is refused; lower the scale, export
   the selection only, or export SVG.
 
-Each can cover the whole diagram or only the selected tables.
+Each can cover the whole diagram or only the selection: the selected tables, the relationships
+between two of them, and the selected notes.
 
 ## Shortcuts
 
@@ -128,6 +149,10 @@ back to yEd's entity labels and crow's-foot arrows.
 | `rg.table.schema` | node | string | Table schema, when it has one |
 | `rg.table.columns` | node | string | The columns (see below) |
 | `rg.table.x`, `rg.table.y` | node | double | The box's top-left corner |
+| `rg.node.kind` | node | string | `note` on a note; a node without it is a table |
+| `rg.note.text` | node | string | A note's text, one line per line (plain text, not escaped) |
+| `rg.note.x`, `rg.note.y` | node | double | A note's top-left corner |
+| `rg.note.width`, `rg.note.height` | node | double | A note's size |
 | `rg.relation.from_columns` | edge | string | Columns of the referencing (*many*) side |
 | `rg.relation.to_columns` | edge | string | Columns of the referenced (*one*) side |
 | `rg.relation.cardinality` | edge | string | `one_to_one`, `one_to_many` or `many_to_many` |
@@ -137,7 +162,9 @@ Nodes are `n<id>` and edges `e<id>`; an edge's `source` is the *from* table. Lis
 per line, and `\`, tab, newline and carriage return are backslash-escaped (`\\`, `\t`, `\n`,
 `\r`). A column line is `name<TAB>type<TAB>flags`, where flags is a comma-separated subset of `pk`
 and `nn`. A diagram's origin stores only the profile id, never a host, user or password. Routed
-edges are written as `y:Path` bends.
+edges are written as `y:Path` bends. A note is also written as a yEd `y:UMLNoteNode` (geometry and
+a label holding the text), so yEd shows it; without the `rg.*` note data the reader uses that
+geometry and label.
 
 ## Limits
 

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use rustgrid_diagram::{
-    Diagram, DiagramColumn, DiagramTable, Endpoint, LayoutOptions, Origin, Point, Relation,
-    RouteOptions, Routes, Size, layout, route_all, straight,
+    Diagram, DiagramColumn, DiagramNote, DiagramTable, Endpoint, LayoutOptions, Origin, Point,
+    Relation, RouteOptions, Routes, Size, layout, route_all, straight,
 };
 
 const EPS: f32 = 0.01;
@@ -132,6 +132,36 @@ fn walled() -> Diagram {
     ];
     diagram.relations = vec![relation(10, (1, "c2"), (2, "c0"))];
     diagram
+}
+
+#[test]
+fn routes_avoid_notes() {
+    let options = RouteOptions::default();
+    let mut diagram = walled();
+    // The wall is a note instead of a table: the edge still goes around it.
+    let wall = diagram.tables.pop().unwrap();
+    let wall_size = Size {
+        width: 120.0,
+        height: options.header_height + options.row_height * 20.0,
+    };
+    diagram.notes.push(DiagramNote {
+        id: 3,
+        text: "wall".into(),
+        pos: wall.pos,
+        size: wall_size,
+    });
+    let sizes = sizes(&diagram, &options);
+    let routes = route_all(&diagram, &sizes, &options);
+    let route = &routes[&10];
+    assert!(route.len() > 2, "the route bends around the note");
+    for pair in route.windows(2) {
+        assert!(
+            !crosses(pair[0], pair[1], wall.pos, wall_size, options.margin),
+            "the route crosses the note with {:?} -> {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
 }
 
 #[test]

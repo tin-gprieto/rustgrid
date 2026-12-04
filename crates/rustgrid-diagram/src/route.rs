@@ -162,25 +162,32 @@ fn self_loop(
     ])
 }
 
-/// Routes every relationship whose two tables are in the diagram.
+/// Routes every relationship whose two tables are in the diagram. Notes (with their own size)
+/// are obstacles like the table boxes.
 pub fn route_all(diagram: &Diagram, sizes: &HashMap<u64, Size>, options: &RouteOptions) -> Routes {
     let margin = options.margin;
     let obstacles: Vec<(u64, Rect)> = diagram
         .tables
         .iter()
-        .map(|table| {
-            let size = size_of(sizes, table.id);
+        .map(|table| (table.id, table.pos, size_of(sizes, table.id)))
+        .chain(
+            diagram
+                .notes
+                .iter()
+                .map(|note| (note.id, note.pos, note.size)),
+        )
+        .map(|(id, pos, size)| {
             let rect = Rect {
                 origin: Point {
-                    x: table.pos.x - margin,
-                    y: table.pos.y - margin,
+                    x: pos.x - margin,
+                    y: pos.y - margin,
                 },
                 size: Size {
                     width: size.width + 2.0 * margin,
                     height: size.height + 2.0 * margin,
                 },
             };
-            (table.id, rect)
+            (id, rect)
         })
         .collect();
 

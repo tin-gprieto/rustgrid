@@ -17,8 +17,8 @@ pub use from_schema::{SchemaEntry, add_schemas, from_schemas};
 pub use history::{HISTORY_CAP, History};
 pub use layout::{LayoutOptions, layout, place_right_of};
 pub use model::{
-    Cardinality, Diagram, DiagramColumn, DiagramTable, Endpoint, Origin, Point, Rect, Relation,
-    Size,
+    Cardinality, DEFAULT_NOTE_SIZE, Diagram, DiagramColumn, DiagramNote, DiagramTable, Endpoint,
+    Origin, Point, Rect, Relation, Size, clean_note_text,
 };
 pub use route::{RouteOptions, Routes, route_all, straight};
 pub use svg::{SvgColors, SvgFont, SvgStyle, to_svg};

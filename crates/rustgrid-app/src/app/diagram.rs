@@ -64,12 +64,13 @@ impl DiagramTab {
     pub(super) fn is_unsaved(&self, cx: &App) -> bool {
         let view = self.view.read(cx);
         let diagram = view.diagram();
-        needs_save(
-            view.is_dirty(),
-            self.path.is_some(),
-            diagram.tables.is_empty() && diagram.relations.is_empty(),
-        )
+        needs_save(view.is_dirty(), self.path.is_some(), is_blank(diagram))
     }
+}
+
+/// Whether `diagram` holds nothing: no tables, relations or notes.
+pub(super) fn is_blank(diagram: &Diagram) -> bool {
+    diagram.tables.is_empty() && diagram.relations.is_empty() && diagram.notes.is_empty()
 }
 
 /// The unsaved rule: a dirty history always counts; a diagram never saved counts once it holds
@@ -116,7 +117,8 @@ fn temporary_path(path: &Path) -> PathBuf {
     folder.join(format!(".{name}.{}.{serial}.tmp", std::process::id()))
 }
 
-/// The selected tables and the relationships between two of them (Export → selection).
+/// The selected tables and notes, and the relationships between two of the tables (Export →
+/// selection).
 pub(super) fn subset(diagram: &Diagram, tables: &HashSet<u64>) -> Diagram {
     Diagram {
         name: diagram.name.clone(),
@@ -133,6 +135,12 @@ pub(super) fn subset(diagram: &Diagram, tables: &HashSet<u64>) -> Diagram {
             .filter(|relation| {
                 tables.contains(&relation.from.table) && tables.contains(&relation.to.table)
             })
+            .cloned()
+            .collect(),
+        notes: diagram
+            .notes
+            .iter()
+            .filter(|note| tables.contains(&note.id))
             .cloned()
             .collect(),
     }
@@ -156,6 +164,7 @@ pub(super) fn svg_style(palette: Theme, background: Option<u32>) -> SvgStyle {
             muted_text: hex(palette.text_muted),
             primary_key: hex(palette.brand),
             edge: hex(palette.text_muted),
+            note_fill: hex(palette.note_bg),
         },
         background: background.map(hex),
         font: SvgFont {
@@ -264,6 +273,9 @@ fn warning_text(warning: &ReadWarning) -> String {
             target = target.clone()
         )
         .to_string(),
+        ReadWarning::NoteEdge { edge } => {
+            t!("diagram.warning_note_edge", edge = edge.clone()).to_string()
+        }
     }
 }
 
@@ -1052,7 +1064,7 @@ impl AppView {
         let Some(tab) = self.diagrams.get(index) else {
             return;
         };
-        let has_selection = !tab.view.read(cx).selected_tables().is_empty();
+        let has_selection = !tab.view.read(cx).selected_items().is_empty();
         self.diagram_export_dialog = Some(DiagramExportDialog {
             tab_id: tab.id,
             format: ExportFormat::Graphml,
@@ -1099,7 +1111,7 @@ impl AppView {
             return;
         };
         let view = tab.view.read(cx);
-        let only = (choice.selection_only && choice.has_selection).then(|| view.selected_tables());
+        let only = (choice.selection_only && choice.has_selection).then(|| view.selected_items());
         let routes = view.routes();
         let diagram = match &only {
             Some(tables) => subset(view.diagram(), tables),
@@ -1668,14 +1680,24 @@ mod tests {
 
     #[test]
     fn diagram_selection_subset_keeps_relations_between_selected_tables() {
-        let diagram = sample();
+        let mut diagram = sample();
+        diagram.notes.push(rustgrid_diagram::DiagramNote {
+            id: 40,
+            text: "a\nb".into(),
+            ..Default::default()
+        });
         let both = subset(&diagram, &HashSet::from([1, 2]));
         assert_eq!(both.tables.len(), 2);
         assert_eq!(both.relations.len(), 1);
         let one = subset(&diagram, &HashSet::from([1, 3]));
         assert_eq!(one.tables.len(), 2);
         assert!(one.relations.is_empty());
+        assert!(one.notes.is_empty());
         assert_eq!(one.name, diagram.name);
+        // A note goes with the selection only when it is selected.
+        let with_note = subset(&diagram, &HashSet::from([40]));
+        assert_eq!(with_note.notes, diagram.notes);
+        assert!(with_note.tables.is_empty());
     }
 
     #[test]
@@ -1688,5 +1710,15 @@ mod tests {
         assert!(!needs_save(false, true, false));
         assert!(needs_save(true, true, false));
         assert!(needs_save(true, false, true));
+        // A never-saved diagram holding only a note is not blank, so it must ask.
+        let mut notes_only = Diagram::new("d", rustgrid_diagram::Origin::Free);
+        assert!(is_blank(&notes_only));
+        notes_only.notes.push(rustgrid_diagram::DiagramNote {
+            id: 1,
+            text: "n".into(),
+            ..Default::default()
+        });
+        assert!(!is_blank(&notes_only));
+        assert!(needs_save(false, false, is_blank(&notes_only)));
     }
 }

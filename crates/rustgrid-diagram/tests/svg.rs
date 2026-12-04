@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use rustgrid_diagram::{
-    Cardinality, Diagram, DiagramColumn, DiagramTable, Endpoint, Origin, Point, Relation,
-    RouteOptions, Size, SvgStyle, route_all, to_svg,
+    Cardinality, Diagram, DiagramColumn, DiagramNote, DiagramTable, Endpoint, Origin, Point,
+    Relation, RouteOptions, Size, SvgStyle, route_all, to_svg,
 };
 
 fn column(name: &str, data_type: &str, primary_key: bool) -> DiagramColumn {
@@ -66,12 +66,24 @@ fn sample() -> Diagram {
         relation(10, (2, "customer_id"), (1, "id"), Cardinality::OneToMany),
         relation(11, (3, "order_id"), (2, "id"), Cardinality::OneToOne),
     ];
+    diagram.notes = vec![DiagramNote {
+        id: 20,
+        text: "Remember & <check>\n  second line\n\nfourth".into(),
+        pos: Point { x: 0.0, y: 300.0 },
+        size: Size {
+            width: 200.0,
+            height: 100.0,
+        },
+    }];
     diagram
 }
 
 #[derive(Default)]
 struct Parsed {
     table_rects: usize,
+    note_rects: usize,
+    /// The texts of class `note-text`, in order.
+    note_texts: Vec<String>,
     rects: usize,
     relation_lines: usize,
     texts: Vec<String>,
@@ -81,6 +93,7 @@ fn parse(svg: &str) -> Parsed {
     let mut reader = Reader::from_str(svg);
     let mut parsed = Parsed::default();
     let mut in_text = false;
+    let mut note_text = false;
     loop {
         match reader.read_event().expect("the SVG parses") {
             Event::Start(e) | Event::Empty(e) => {
@@ -94,6 +107,9 @@ fn parse(svg: &str) -> Parsed {
                         if class.as_deref() == Some("table") {
                             parsed.table_rects += 1;
                         }
+                        if class.as_deref() == Some("note") {
+                            parsed.note_rects += 1;
+                        }
                     }
                     b"polyline" if class.as_deref() == Some("relation") => {
                         parsed.relation_lines += 1;
@@ -101,6 +117,7 @@ fn parse(svg: &str) -> Parsed {
                     b"text" => {
                         in_text = true;
                         parsed.texts.push(String::new());
+                        note_text = class.as_deref() == Some("note-text");
                     }
                     _ => {}
                 }
@@ -114,7 +131,13 @@ fn parse(svg: &str) -> Parsed {
                 let resolved = quick_xml::escape::resolve_predefined_entity(&entity).unwrap();
                 parsed.texts.last_mut().unwrap().push_str(resolved);
             }
-            Event::End(e) if e.name().as_ref() == b"text" => in_text = false,
+            Event::End(e) if e.name().as_ref() == b"text" => {
+                in_text = false;
+                if note_text {
+                    let text = parsed.texts.last().unwrap().clone();
+                    parsed.note_texts.push(text);
+                }
+            }
             Event::Eof => break,
             _ => {}
         }
@@ -177,6 +200,23 @@ fn svg_can_export_only_the_selection() {
     assert_eq!(parsed.table_rects, 2);
     assert_eq!(parsed.relation_lines, 1);
     assert!(!parsed.texts.iter().any(|t| t == "notes"));
+    // A note is exported with the selection only when it is selected.
+    assert!(!parsed.texts.iter().any(|t| t.contains("Remember")));
+    let only: HashSet<u64> = [20].into_iter().collect();
+    let parsed = parse(&render(Some(&only), &SvgStyle::default()));
+    assert_eq!(parsed.table_rects, 0);
+    assert_eq!(parsed.note_rects, 1);
+    assert!(parsed.texts.iter().any(|t| t == "Remember & <check>"));
+}
+
+#[test]
+fn svg_draws_notes_one_text_per_line() {
+    let svg = render(None, &SvgStyle::default());
+    let parsed = parse(&svg);
+    assert_eq!(parsed.note_rects, 1);
+    let lines: Vec<&str> = parsed.note_texts.iter().map(String::as_str).collect();
+    assert_eq!(lines, ["Remember & <check>", "  second line", "fourth"]);
+    assert!(svg.contains(&SvgStyle::default().colors.note_fill));
 }
 
 #[test]

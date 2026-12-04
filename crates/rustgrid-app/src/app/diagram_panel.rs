@@ -1,6 +1,6 @@
 //! The free diagram's property panel: a right-docked column beside the canvas that edits the
-//! selected table (name, columns, New Relationship) or relationship (cardinality, name, columns,
-//! delete). Every committed field is one history entry, through [`DiagramView::apply_edit`].
+//! selected table (name, columns, New Relationship), relationship (cardinality, name, columns,
+//! delete) or note (its multi-line text). Every committed field is one history entry, through [`DiagramView::apply_edit`].
 
 use std::collections::HashMap;
 
@@ -89,6 +89,10 @@ pub(super) enum DiagramEdit {
     DeleteRelation {
         relation: u64,
     },
+    SetNoteText {
+        note: u64,
+        text: String,
+    },
 }
 
 /// Rename `old` to `new` in every relationship endpoint on `table`.
@@ -115,7 +119,10 @@ fn table_mut(tables: &mut [DiagramTable], id: u64) -> Option<&mut DiagramTable> 
 pub(super) fn apply_edit(diagram: &mut Diagram, edit: DiagramEdit) -> Option<u64> {
     let next_id = diagram.next_id();
     let Diagram {
-        tables, relations, ..
+        tables,
+        relations,
+        notes,
+        ..
     } = diagram;
     match edit {
         DiagramEdit::RenameTable { table, name } => {
@@ -275,6 +282,11 @@ pub(super) fn apply_edit(diagram: &mut Diagram, edit: DiagramEdit) -> Option<u64
         DiagramEdit::DeleteRelation { relation } => {
             relations.retain(|r| r.id != relation);
         }
+        DiagramEdit::SetNoteText { note, text } => {
+            if let Some(note) = notes.iter_mut().find(|n| n.id == note) {
+                note.text = rustgrid_diagram::clean_note_text(&text);
+            }
+        }
     }
     None
 }
@@ -303,6 +315,7 @@ pub(super) enum PanelField {
     ColumnName(u64, usize),
     ColumnType(u64, usize),
     RelationName(u64),
+    NoteText(u64),
 }
 
 impl PanelField {
@@ -324,6 +337,7 @@ impl PanelField {
                 relation,
                 name: text,
             },
+            PanelField::NoteText(note) => DiagramEdit::SetNoteText { note, text },
         }
     }
 }
@@ -333,6 +347,7 @@ impl PanelField {
 enum PanelKey {
     Table { id: u64, columns: usize },
     Relation { id: u64 },
+    Note { id: u64 },
 }
 
 /// One column row's fields.
@@ -350,7 +365,8 @@ pub(super) struct DiagramPanel {
     synced_revision: Option<u64>,
     /// A focused field was skipped by the last sync, so the next render syncs again.
     stale: bool,
-    /// Focus the table name field on the next render (New Table, double-click on a table).
+    /// Focus the table name field, or a note's text, on the next render (New Table / New Note,
+    /// double-click on a table or a note).
     pub(super) focus_name: bool,
     /// Typed text by field, committed on Enter/blur (or before any other edit).
     drafts: HashMap<PanelField, String>,
@@ -368,6 +384,8 @@ pub(super) struct DiagramPanel {
     cardinality: Option<Entity<ComboBox>>,
     from_columns: Option<Entity<ComboBox>>,
     to_columns: Option<Entity<ComboBox>>,
+    /// Note mode: the multi-line text.
+    note_text: Option<Entity<ui::TextArea>>,
 }
 
 fn cardinality_value(cardinality: Cardinality) -> &'static str {
@@ -421,7 +439,7 @@ fn default_source_column(table: &DiagramTable) -> String {
 }
 
 impl DiagramView {
-    /// The panel's key for the current selection: one table or one relationship of a free
+    /// The panel's key for the current selection: one table, relationship or note of a free
     /// diagram.
     fn panel_key(&self) -> Option<PanelKey> {
         let diagram = self.diagram();
@@ -434,6 +452,9 @@ impl DiagramView {
                 id,
                 columns: table.columns.len(),
             });
+        }
+        if diagram.note(id).is_some() {
+            return Some(PanelKey::Note { id });
         }
         diagram
             .relations
@@ -492,6 +513,31 @@ impl DiagramView {
                 }))
                 .on_submit(Rc::new(move |_window, cx| {
                     let _ = submit.update(cx, |view, cx| view.commit_panel_field(field, cx));
+                }))
+                .on_blur(Rc::new(move |_window, cx| {
+                    let _ = weak.update(cx, |view, cx| view.commit_panel_field(field, cx));
+                }))
+        })
+    }
+
+    /// A note's multi-line text: staged per keystroke, committed on blur (one history entry).
+    fn panel_note_area(
+        &self,
+        note: u64,
+        text: String,
+        cx: &mut Context<'_, Self>,
+    ) -> Entity<ui::TextArea> {
+        let theme = self.theme();
+        let field = PanelField::NoteText(note);
+        let weak = cx.weak_entity();
+        cx.new(move |cx| {
+            let change = weak.clone();
+            ui::TextArea::new(theme, text, ui::TextAreaOptions::default(), cx)
+                .on_change(Rc::new(move |text, _window, cx| {
+                    let text = text.to_string();
+                    let _ = change.update(cx, |view, _| {
+                        view.panel.drafts.insert(field, text);
+                    });
                 }))
                 .on_blur(Rc::new(move |_window, cx| {
                     let _ = weak.update(cx, |view, cx| view.commit_panel_field(field, cx));
@@ -671,6 +717,12 @@ impl DiagramView {
                 self.panel.from_columns = Some(self.panel_columns_combo(id, true, cx));
                 self.panel.to_columns = Some(self.panel_columns_combo(id, false, cx));
             }
+            Some(PanelKey::Note { id }) => {
+                let Some(note) = self.diagram().note(id).cloned() else {
+                    return;
+                };
+                self.panel.note_text = Some(self.panel_note_area(id, note.text, cx));
+            }
             None => {}
         }
     }
@@ -797,6 +849,18 @@ impl DiagramView {
                     }
                 }
             }
+            Some(PanelKey::Note { id }) => {
+                if let (Some(note), Some(area)) = (diagram.note(id), &self.panel.note_text)
+                    && area.read(cx).current_text(cx).as_deref() != Some(note.text.as_str())
+                {
+                    if area.read(cx).is_focused(window, cx) {
+                        complete = false;
+                    } else {
+                        let text = note.text.clone();
+                        area.update(cx, |area, cx| area.set_text(text, cx));
+                    }
+                }
+            }
             None => {}
         }
         complete
@@ -817,11 +881,20 @@ impl DiagramView {
             self.panel.stale = !self.sync_panel_values(window, cx);
             self.panel.synced_revision = Some(revision);
         }
-        if std::mem::take(&mut self.panel.focus_name)
-            && let Some(name) = self.panel.name.clone()
-            && matches!(self.panel.key, Some(PanelKey::Table { .. }))
-        {
-            name.update(cx, |input, cx| input.focus_state(window, cx));
+        if std::mem::take(&mut self.panel.focus_name) {
+            match self.panel.key {
+                Some(PanelKey::Table { .. }) => {
+                    if let Some(name) = self.panel.name.clone() {
+                        name.update(cx, |input, cx| input.focus_state(window, cx));
+                    }
+                }
+                Some(PanelKey::Note { .. }) => {
+                    if let Some(area) = self.panel.note_text.clone() {
+                        area.update(cx, |area, cx| area.focus_state(window, cx));
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -839,6 +912,7 @@ impl DiagramView {
         let body = match self.panel.key {
             Some(PanelKey::Table { id, .. }) => self.render_table_panel(id, cx),
             Some(PanelKey::Relation { id }) => self.render_relation_panel(id, cx),
+            Some(PanelKey::Note { .. }) => self.render_note_panel(),
             None => div()
                 .text_color(rgb(theme.text_muted))
                 .child(t!("diagram.panel_empty").to_string())
@@ -1061,6 +1135,28 @@ impl DiagramView {
         .into_any_element()
     }
 
+    fn render_note_panel(&self) -> AnyElement {
+        let theme = self.theme();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.panel_label("diagram.panel_note"));
+        if let Some(area) = &self.panel.note_text {
+            body = body.child(
+                div()
+                    .h(px(220.0))
+                    .p_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .bg(rgb(theme.input_bg))
+                    .child(area.clone()),
+            );
+        }
+        body.into_any_element()
+    }
+
     fn render_relation_panel(&self, relation: u64, cx: &mut Context<'_, Self>) -> AnyElement {
         let theme = self.theme();
         let diagram = self.diagram();
@@ -1190,6 +1286,32 @@ mod tests {
             },
         );
         assert!(!changed);
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn diagram_panel_note_text_commit_is_one_history_entry() {
+        let mut original = sample();
+        original.notes.push(rustgrid_diagram::DiagramNote {
+            id: 9,
+            text: "old".into(),
+            ..Default::default()
+        });
+        let mut diagram = original.clone();
+        let mut history = History::new();
+        let (changed, created) = commit_edit(
+            &mut diagram,
+            &mut history,
+            DiagramEdit::SetNoteText {
+                note: 9,
+                text: "first  \r\nsecond\tline\n\nlast".into(),
+            },
+        );
+        assert!(changed);
+        assert_eq!(created, None);
+        // Lines are kept; CRLF, tabs and trailing spaces are cleaned.
+        assert_eq!(diagram.notes[0].text, "first\nsecond line\n\nlast");
+        assert_eq!(history.undo(diagram).as_ref(), Some(&original));
         assert!(!history.can_undo());
     }
 

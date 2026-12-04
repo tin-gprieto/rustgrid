@@ -9,7 +9,8 @@ use quick_xml::{Reader, Writer, XmlVersion};
 
 use crate::error::{Error, Result};
 use crate::model::{
-    Cardinality, Diagram, DiagramColumn, DiagramTable, Endpoint, Origin, Point, Relation, Size,
+    Cardinality, DEFAULT_NOTE_SIZE, Diagram, DiagramColumn, DiagramNote, DiagramTable, Endpoint,
+    Origin, Point, Relation, Size, clean_note_text,
 };
 use crate::route::Routes;
 
@@ -37,6 +38,12 @@ const K_TABLE_SCHEMA: &str = "rg.table.schema";
 const K_TABLE_COLUMNS: &str = "rg.table.columns";
 const K_TABLE_X: &str = "rg.table.x";
 const K_TABLE_Y: &str = "rg.table.y";
+const K_NODE_KIND: &str = "rg.node.kind";
+const K_NOTE_TEXT: &str = "rg.note.text";
+const K_NOTE_X: &str = "rg.note.x";
+const K_NOTE_Y: &str = "rg.note.y";
+const K_NOTE_WIDTH: &str = "rg.note.width";
+const K_NOTE_HEIGHT: &str = "rg.note.height";
 const K_RELATION_FROM: &str = "rg.relation.from_columns";
 const K_RELATION_TO: &str = "rg.relation.to_columns";
 const K_RELATION_CARDINALITY: &str = "rg.relation.cardinality";
@@ -45,7 +52,7 @@ const K_NODE_GRAPHICS: &str = "yed.nodegraphics";
 const K_EDGE_GRAPHICS: &str = "yed.edgegraphics";
 
 /// The RustGrid keys: id (also its `attr.name`), domain and type.
-const RG_KEYS: [(&str, &str, &str); 14] = [
+const RG_KEYS: [(&str, &str, &str); 20] = [
     (K_DIAGRAM_NAME, "graph", "string"),
     (K_ORIGIN_KIND, "graph", "string"),
     (K_ORIGIN_PROFILE, "graph", "string"),
@@ -56,6 +63,12 @@ const RG_KEYS: [(&str, &str, &str); 14] = [
     (K_TABLE_COLUMNS, "node", "string"),
     (K_TABLE_X, "node", "double"),
     (K_TABLE_Y, "node", "double"),
+    (K_NODE_KIND, "node", "string"),
+    (K_NOTE_TEXT, "node", "string"),
+    (K_NOTE_X, "node", "double"),
+    (K_NOTE_Y, "node", "double"),
+    (K_NOTE_WIDTH, "node", "double"),
+    (K_NOTE_HEIGHT, "node", "double"),
     (K_RELATION_FROM, "edge", "string"),
     (K_RELATION_TO, "edge", "string"),
     (K_RELATION_CARDINALITY, "edge", "string"),
@@ -79,6 +92,8 @@ pub enum ReadWarning {
         source: String,
         target: String,
     },
+    /// An edge to or from a note was dropped: notes never take part in relationships.
+    NoteEdge { edge: String },
 }
 
 /// A diagram read from GraphML.
@@ -168,6 +183,9 @@ fn write_document(w: &mut XmlWriter, diagram: &Diagram, routes: Option<&Routes>)
                     for table in &diagram.tables {
                         write_node(w, table, boxes[&table.id])?;
                     }
+                    for note in &diagram.notes {
+                        write_note(w, note)?;
+                    }
                     for relation in &diagram.relations {
                         let route = routes.and_then(|routes| routes.get(&relation.id));
                         write_edge(w, diagram, &boxes, relation, route)?;
@@ -220,6 +238,57 @@ fn write_node(w: &mut XmlWriter, table: &DiagramTable, size: Size) -> io::Result
             w.create_element("data")
                 .with_attribute(("key", K_NODE_GRAPHICS))
                 .write_inner_content(|w| write_entity(w, table, size))?;
+            Ok(())
+        })?;
+    Ok(())
+}
+
+/// A note: its `rg.*` data plus a yEd `y:UMLNoteNode` whose label is the text.
+fn write_note(w: &mut XmlWriter, note: &DiagramNote) -> io::Result<()> {
+    w.create_element("node")
+        .with_attribute(("id", node_id(note.id).as_str()))
+        .write_inner_content(|w| {
+            data(w, K_NODE_KIND, "note")?;
+            data(w, K_NOTE_TEXT, &note.text)?;
+            data(w, K_NOTE_X, &note.pos.x.to_string())?;
+            data(w, K_NOTE_Y, &note.pos.y.to_string())?;
+            data(w, K_NOTE_WIDTH, &note.size.width.to_string())?;
+            data(w, K_NOTE_HEIGHT, &note.size.height.to_string())?;
+            w.create_element("data")
+                .with_attribute(("key", K_NODE_GRAPHICS))
+                .write_inner_content(|w| {
+                    w.create_element("y:UMLNoteNode").write_inner_content(|w| {
+                        w.create_element("y:Geometry")
+                            .with_attributes([
+                                ("height", note.size.height.to_string().as_str()),
+                                ("width", note.size.width.to_string().as_str()),
+                                ("x", note.pos.x.to_string().as_str()),
+                                ("y", note.pos.y.to_string().as_str()),
+                            ])
+                            .write_empty()?;
+                        w.create_element("y:Fill")
+                            .with_attributes([("color", "#FFF2CC"), ("transparent", "false")])
+                            .write_empty()?;
+                        w.create_element("y:BorderStyle")
+                            .with_attributes([
+                                ("color", "#000000"),
+                                ("type", "line"),
+                                ("width", "1.0"),
+                            ])
+                            .write_empty()?;
+                        w.create_element("y:NodeLabel")
+                            .with_attributes([
+                                ("alignment", "left"),
+                                ("autoSizePolicy", "content"),
+                                ("modelName", "internal"),
+                                ("modelPosition", "tl"),
+                                ("xml:space", "preserve"),
+                            ])
+                            .write_text_content(BytesText::new(&note.text))?;
+                        Ok(())
+                    })?;
+                    Ok(())
+                })?;
             Ok(())
         })?;
     Ok(())
@@ -781,6 +850,13 @@ pub fn read(input: &str) -> Result<ReadResult> {
         .iter()
         .map(|node| ids.claim(node.attr("id").unwrap_or_default(), 'n'))
         .collect();
+    let kinds: Vec<NodeKind> = nodes.iter().map(|node| NodeKind::of(node, &keys)).collect();
+    let is_note = |id: &str| {
+        nodes
+            .iter()
+            .zip(&kinds)
+            .any(|(node, kind)| node.attr("id") == Some(id) && *kind == NodeKind::Note)
+    };
 
     let mut warnings = Vec::new();
     let mut edges = Vec::new();
@@ -789,7 +865,11 @@ pub fn read(input: &str) -> Result<ReadResult> {
         let (source, target) = (xml_id("source"), xml_id("target"));
         let known = |id: &str| nodes.iter().any(|node| node.attr("id") == Some(id));
         if known(&source) && known(&target) {
-            edges.push(edge);
+            if is_note(&source) || is_note(&target) {
+                warnings.push(ReadWarning::NoteEdge { edge: xml_id("id") });
+            } else {
+                edges.push(edge);
+            }
         } else {
             warnings.push(ReadWarning::MissingEndpoint {
                 edge: xml_id("id"),
@@ -805,15 +885,18 @@ pub fn read(input: &str) -> Result<ReadResult> {
 
     let mut needs_layout = false;
     let mut table_of: HashMap<&str, u64> = HashMap::new();
-    for (node, id) in nodes.iter().zip(node_ids) {
+    for ((node, id), kind) in nodes.iter().zip(node_ids).zip(kinds) {
         let id = id.unwrap_or_else(|| ids.next());
-        let (table, positioned) = match NodeKind::of(node) {
-            // Notes are not modelled yet: a note reads as a table named by its (one-line) text.
-            NodeKind::Table | NodeKind::Note => read_table(node, &keys, id),
-        };
-        needs_layout |= !positioned;
-        table_of.insert(node.attr("id").unwrap_or_default(), id);
-        diagram.tables.push(table);
+        match kind {
+            NodeKind::Table => {
+                let (table, positioned) = read_table(node, &keys, id);
+                needs_layout |= !positioned;
+                table_of.insert(node.attr("id").unwrap_or_default(), id);
+                diagram.tables.push(table);
+            }
+            // A note keeps its place (auto-layout never moves notes), so it never asks for one.
+            NodeKind::Note => diagram.notes.push(read_note(node, &keys, id)),
+        }
     }
     for (edge, id) in edges.into_iter().zip(edge_ids) {
         let id = id.unwrap_or_else(|| ids.next());
@@ -878,19 +961,61 @@ fn read_origin(data: &HashMap<&str, &str>) -> Origin {
     }
 }
 
-/// What a `<node>` is drawn as: yEd's `y:UMLNoteNode` is a free-text note, anything else a table.
+/// What a `<node>` is: `rg.node.kind` says so in RustGrid's files; otherwise yEd's
+/// `y:UMLNoteNode` is a free-text note and anything else a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NodeKind {
     Table,
     Note,
 }
 
 impl NodeKind {
-    fn of(node: &Element) -> Self {
-        if node.find("UMLNoteNode").is_some() {
-            NodeKind::Note
-        } else {
-            NodeKind::Table
+    fn of(node: &Element, keys: &HashMap<&str, &str>) -> Self {
+        match data_map(node, keys)
+            .get(K_NODE_KIND)
+            .map(|kind| kind.trim())
+        {
+            Some("note") => NodeKind::Note,
+            Some("table") => NodeKind::Table,
+            _ if node.find("UMLNoteNode").is_some() => NodeKind::Note,
+            _ => NodeKind::Table,
         }
+    }
+}
+
+fn parse_number(value: Option<&str>) -> Option<f32> {
+    value.and_then(|value| value.trim().parse::<f32>().ok())
+}
+
+/// A note: `rg.note.*` data first, then yEd's `y:Geometry` and label text. The text keeps its
+/// lines; a missing size is [`DEFAULT_NOTE_SIZE`], a missing position the origin.
+fn read_note(node: &Element, keys: &HashMap<&str, &str>, id: u64) -> DiagramNote {
+    let data = data_map(node, keys);
+    let geometry = node.find("Geometry");
+    let value = |key: &str, attr: &str| {
+        parse_number(data.get(key).copied())
+            .or_else(|| parse_number(geometry.and_then(|geometry| geometry.attr(attr))))
+    };
+    let text = data
+        .get(K_NOTE_TEXT)
+        .map(|text| text.to_string())
+        .or_else(|| node.find("NodeLabel").map(|label| label.text.clone()))
+        .unwrap_or_default();
+    DiagramNote {
+        id,
+        text: clean_note_text(&text),
+        pos: Point {
+            x: value(K_NOTE_X, "x").unwrap_or_default(),
+            y: value(K_NOTE_Y, "y").unwrap_or_default(),
+        },
+        size: Size {
+            width: value(K_NOTE_WIDTH, "width")
+                .filter(|width| *width > 0.0)
+                .unwrap_or(DEFAULT_NOTE_SIZE.width),
+            height: value(K_NOTE_HEIGHT, "height")
+                .filter(|height| *height > 0.0)
+                .unwrap_or(DEFAULT_NOTE_SIZE.height),
+        },
     }
 }
 
