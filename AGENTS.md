@@ -229,13 +229,25 @@ not a later refactor.
   the file). `sections.rs` computes Colab/JupyterLab-style collapsible sections from Markdown
   heading levels, stored under JupyterLab's `jp-MarkdownHeadingCollapsed` cell metadata. See
   `docs/notebooks.md`.
+- `crates/rustgrid-diagram` — the engine-agnostic **entity-relationship diagram** model (no GPUI,
+  no drivers, no OS; depends only on `rustgrid-core`, `quick-xml` and `thiserror`): `Diagram` holds
+  `DiagramTable`s (columns, position) and `Relation`s (`from` = the referencing/many side, `to` =
+  the referenced side, `Cardinality`), tables and relations sharing one id space (`next_id`), and
+  `Origin::{Free, Database}` — a database diagram stores only the profile id, database and schema.
+  `from_schemas` / `add_schemas` turn `TableSchema`s into tables and 1:N relationships (multi-column
+  and cross-schema foreign keys; a key pointing outside the selection is skipped), `layout` is a
+  deterministic layered auto-layout, `route_all` routes orthogonal edges with A* (`straight` is the
+  drag-time fallback), `History` is a capped snapshot undo/redo with a saved marker, `graphml`
+  reads/writes the lossless `rg.*` keys plus yFiles graphics so yEd opens the same file, and
+  `to_svg` renders the export. See `docs/diagrams.md`.
 - `crates/rustgrid-app` — GPUI binary `RustGrid`: `src/app/` is the view/render layer, split
   by feature (`mod.rs` holds `AppView`, its state, the `Render` entry, free helpers and
   tests; the rest are `impl AppView` submodules: `tree`, `database`, `db_dialog`, `objects`,
   `sidebar`, `tabs`, `toolbar`, `query`, `query_view`, `query_editor`, `grid`, `grid_input`,
   `grid_commit`, `grid_view`, `grid_cell`, `grid_scroll`, `grid_toolbar`, `dialogs`,
   `export`, `import`, `query_import`, `routine`, `routine_view`, `view`, `view_view`, `notebook`, `notebook_view`,
-  `widgets`, `form`). New view code goes in the matching submodule, **not** `mod.rs`.
+  `widgets`, `form`, `diagram`, `diagram_view`, `diagram_panel`, `diagram_wizard`). New view code
+  goes in the matching submodule, **not** `mod.rs`.
   `ui/` is the internal design system (buttons, scrollbars, text fields, dropdowns, ...) and the
   wrapper layer over gpui-kit: put shared chrome there, never one-off `div`s in feature code. Several subtrees are child
   `Entity` views wired through `WeakEntity<AppView>` + `notify_*` invalidation: the Tables/Views
@@ -1236,6 +1248,32 @@ shadcn chrome described above. Implemented today:
     the unsaved-close prompt (`PendingAction::CloseNotebook`), session restore (`SessionNotebook`,
     with the unsaved `.ipynb` text as hot exit) and Options → General → Notebooks (save outputs, rows
     kept per result). Redis/MongoDB connections offer no notebook. See `docs/notebooks.md`.
+
+24. Diagrams (`crates/rustgrid-diagram` + `app/diagram.rs` / `app/diagram_view.rs` /
+    `app/diagram_panel.rs` / `app/diagram_wizard.rs`): the main toolbar's **Design** menu offers
+    New Design, Relationships from a Database…, Open Design… and Recent (eight entries). A diagram
+    tab (`TabKey::Diagram`; `TabKey::Design` is the table designer) holds a `DiagramView` child
+    entity that **owns the `Diagram` and its `History`**: every edit snapshots the model before it
+    and records exactly one entry (`DiagramView::apply_edit` → `diagram_panel::commit_edit`), and
+    the app only reads the view (title `*`, save, session). The view paints one `canvas` in world
+    coordinates under a viewport `{offset, zoom}` (10–400%, names only below 40%) and hit-tests
+    handle → row → header → edge → empty through a coarse grid index; drags listen at the window
+    level and auto-scroll at the edge. A **free** diagram is edited through the right-docked
+    property panel (`diagram_panel.rs`: table name, columns, PK/NOT NULL, move/remove, New
+    Relationship; a relationship's name, cardinality, columns and delete — a text field commits on
+    Enter/blur and is never rewritten while focused), by dragging a relationship from a column
+    row's side handle (row → that column, header → the target's primary key, empty → cancel), and
+    by double-click (empty → New Table there, table → focus its name). Save (`DIAGRAM_TAB_CONTEXT`,
+    on the tab root) works anywhere in the tab; the other commands' key context covers the canvas
+    only, so the panel's inputs keep their own keys. Delete removes one item at
+    once and asks through `DeleteConfirm::DiagramItems` for more. A **database** diagram comes from
+    the two-step wizard (source, then a table checklist; Include related tables is resolved at
+    Create and follows outgoing foreign keys one hop), loads the definitions on the runtime a few at
+    a time, and only changes its layout and membership (Add/Remove Tables; Delete takes tables
+    off). Files are `.graphml` (atomic save, `ConfigStore::diagram_dir`, 20 MB cap, drop and
+    command-line open, `SessionDiagram` hot exit, `PendingAction::CloseDiagram`); Export writes
+    GraphML, SVG, or PNG rasterised with the `resvg` the GPUI engine already pulls in (1×–3×,
+    16 384 px per side). See `docs/diagrams.md`.
 
 Still out of scope: engines other than MySQL, MariaDB, SQLite, SQL Server, PostgreSQL, Oracle,
 ClickHouse and Redis, and the disabled placeholder UI

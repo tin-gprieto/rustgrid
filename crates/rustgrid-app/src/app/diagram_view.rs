@@ -9,11 +9,12 @@ use gpui::{
     TextRun, point, quad,
 };
 use rustgrid_diagram::{
-    Cardinality, Diagram, DiagramColumn, DiagramTable, History, LayoutOptions, Point as DPoint,
-    Rect as DRect, RouteOptions, Routes, Size as DSize,
+    Cardinality, Diagram, DiagramColumn, DiagramTable, Endpoint, History, LayoutOptions,
+    Point as DPoint, Rect as DRect, RouteOptions, Routes, Size as DSize,
 };
 
 use super::diagram::DiagramFileAction;
+use super::diagram_panel::{DiagramEdit, DiagramPanel, commit_edit};
 use super::diagram_wizard::DiagramLoadRequest;
 use super::*;
 
@@ -457,6 +458,44 @@ pub(super) fn tables_in_rect(
         .collect()
 }
 
+/// Where a relationship dragged from a row's handle lands: a row is that column, a header is the
+/// table's primary key, anything else (or a table without a key) cancels.
+pub(super) fn drop_target(diagram: &Diagram, hit: Hit) -> Option<Endpoint> {
+    match hit {
+        Hit::Row { table, column } | Hit::Handle { table, column } => {
+            let name = diagram.table(table)?.columns.get(column)?.name.clone();
+            Some(Endpoint {
+                table,
+                columns: vec![name],
+            })
+        }
+        Hit::Header { table } => {
+            let columns: Vec<String> = diagram
+                .table(table)?
+                .columns
+                .iter()
+                .filter(|column| column.primary_key)
+                .map(|column| column.name.clone())
+                .collect();
+            (!columns.is_empty()).then_some(Endpoint { table, columns })
+        }
+        Hit::Edge { .. } | Hit::Empty => None,
+    }
+}
+
+/// Delete `selection` from `diagram`: tables go with their relationships; a relationship on its
+/// own only when the diagram is editable (a database diagram mirrors its foreign keys).
+pub(super) fn delete_items(diagram: &mut Diagram, selection: &BTreeSet<u64>) {
+    if diagram.is_editable() {
+        diagram
+            .relations
+            .retain(|relation| !selection.contains(&relation.id));
+    }
+    for id in selection {
+        diagram.remove_table(*id);
+    }
+}
+
 /// How far one nudge moves the selection (world units): an arrow key, or Shift + an arrow key.
 const NUDGE: f32 = 10.0;
 const NUDGE_FINE: f32 = 1.0;
@@ -495,6 +534,15 @@ enum DragOp {
         start: DPoint,
         current: DPoint,
         base: BTreeSet<u64>,
+        pointer: Point<Pixels>,
+    },
+    /// A relationship dragged from the side handle of `source`'s row: a guide line from `start`
+    /// to `current` (world), and what the pointer is over (`target`).
+    Connect {
+        source: (u64, usize),
+        start: DPoint,
+        current: DPoint,
+        target: Hit,
         pointer: Point<Pixels>,
     },
 }
@@ -546,6 +594,8 @@ pub(super) struct DiagramView {
     /// A database diagram's connection is open and its profile saved (pushed by the app, which
     /// renders this view cached): Add/Remove Tables is enabled.
     source_ready: bool,
+    /// The free diagram's property panel (its fields are built on render).
+    pub(super) panel: DiagramPanel,
 }
 
 impl DiagramView {
@@ -585,6 +635,7 @@ impl DiagramView {
             load_error: None,
             load_request: None,
             source_ready: false,
+            panel: DiagramPanel::default(),
         };
         view.reroute(cx);
         view
@@ -751,7 +802,8 @@ impl DiagramView {
 
     /// Ask the app to save / export this tab. Deferred: the app reads this view, which is still
     /// being updated while a toolbar listener runs.
-    fn request_file_action(&self, action: DiagramFileAction, cx: &mut Context<'_, Self>) {
+    fn request_file_action(&mut self, action: DiagramFileAction, cx: &mut Context<'_, Self>) {
+        self.flush_panel_drafts(cx);
         let app = self.app.clone();
         let view = cx.entity();
         cx.defer(move |cx| {
@@ -901,10 +953,47 @@ impl DiagramView {
         self.after_model_change(cx);
     }
 
+    /// Commit one model edit (a panel control, a relationship drag) as one history entry, after
+    /// the panel's typed-but-uncommitted fields.
+    pub(super) fn apply_edit(&mut self, edit: DiagramEdit, cx: &mut Context<'_, Self>) {
+        self.flush_panel_drafts(cx);
+        self.commit_edit_now(edit, cx);
+    }
+
+    /// Commit `edit` as one history entry; a created relationship becomes the selection. `false`
+    /// when nothing changed.
+    pub(super) fn commit_edit_now(
+        &mut self,
+        edit: DiagramEdit,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if !self.diagram.is_editable() || self.drag.is_some() {
+            return false;
+        }
+        let (changed, created) =
+            commit_edit(Rc::make_mut(&mut self.diagram), &mut self.history, edit);
+        if let Some(id) = created {
+            self.selection = BTreeSet::from([id]);
+        }
+        if changed {
+            self.after_model_change(cx);
+        }
+        changed
+    }
+
+    pub(super) fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    pub(super) fn selection(&self) -> &BTreeSet<u64> {
+        &self.selection
+    }
+
     pub(super) fn undo(&mut self, cx: &mut Context<'_, Self>) {
         if self.drag.is_some() {
             return;
         }
+        self.flush_panel_drafts(cx);
         if let Some(previous) = self.history.undo((*self.diagram).clone()) {
             self.diagram = Rc::new(previous);
             self.after_model_change(cx);
@@ -915,6 +1004,7 @@ impl DiagramView {
         if self.drag.is_some() {
             return;
         }
+        self.flush_panel_drafts(cx);
         if let Some(next) = self.history.redo((*self.diagram).clone()) {
             self.diagram = Rc::new(next);
             self.after_model_change(cx);
@@ -925,6 +1015,7 @@ impl DiagramView {
         if self.drag.is_some() {
             return;
         }
+        self.flush_panel_drafts(cx);
         let before = (*self.diagram).clone();
         rustgrid_diagram::layout(
             Rc::make_mut(&mut self.diagram),
@@ -957,12 +1048,14 @@ impl DiagramView {
         cx.notify();
     }
 
-    /// New Table: a table with an `id` primary key at the viewport centre (moved down-right while
-    /// another table already sits exactly there), selected.
-    pub(super) fn new_table(&mut self, cx: &mut Context<'_, Self>) {
+    /// New Table: a table with an `id` primary key centred on `at` (world), or on the viewport
+    /// centre, moved down-right while another table already sits exactly there. It is selected
+    /// and its name is focused in the panel.
+    pub(super) fn new_table(&mut self, at: Option<DPoint>, cx: &mut Context<'_, Self>) {
         if !self.diagram.is_editable() || self.drag.is_some() {
             return;
         }
+        self.flush_panel_drafts(cx);
         let before = (*self.diagram).clone();
         let name = (1..)
             .map(|n| format!("table{n}"))
@@ -982,13 +1075,15 @@ impl DiagramView {
         };
         let size = table_size(&table);
         let canvas = self.canvas_size();
-        let centre = screen_to_world(
-            self.viewport,
-            DPoint {
-                x: canvas.width / 2.0,
-                y: canvas.height / 2.0,
-            },
-        );
+        let centre = at.unwrap_or_else(|| {
+            screen_to_world(
+                self.viewport,
+                DPoint {
+                    x: canvas.width / 2.0,
+                    y: canvas.height / 2.0,
+                },
+            )
+        });
         let mut pos = DPoint {
             x: centre.x - size.width / 2.0,
             y: centre.y - size.height / 2.0,
@@ -1005,28 +1100,40 @@ impl DiagramView {
         let id = table.id;
         Rc::make_mut(&mut self.diagram).tables.push(table);
         self.selection = BTreeSet::from([id]);
+        self.panel.focus_name = true;
         self.record(before, cx);
     }
 
-    /// Delete: remove the selected tables (with their relationships) and relationships.
+    /// Delete: one item of a free diagram goes at once, more than one asks first through the
+    /// shared confirm dialog. A database diagram only takes tables off, without asking.
     pub(super) fn delete_selection(&mut self, cx: &mut Context<'_, Self>) {
+        if self.selection.is_empty() || self.drag.is_some() {
+            return;
+        }
+        let count = self.selection.len();
+        if self.diagram.is_editable() && count > 1 {
+            let app = self.app.clone();
+            let view = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = app.update(cx, |app, cx| {
+                    app.delete_confirm = Some(DeleteConfirm::DiagramItems { view, count });
+                    cx.notify();
+                });
+            });
+            return;
+        }
+        self.delete_selection_now(cx);
+    }
+
+    /// Remove the selected tables (with their relationships) and relationships, as one history
+    /// entry.
+    pub(super) fn delete_selection_now(&mut self, cx: &mut Context<'_, Self>) {
         if self.selection.is_empty() || self.drag.is_some() {
             return;
         }
         let before = (*self.diagram).clone();
         let selection = std::mem::take(&mut self.selection);
-        let editable = self.diagram.is_editable();
-        let diagram = Rc::make_mut(&mut self.diagram);
-        // A database diagram mirrors its foreign keys: Delete only takes tables off it (with
-        // their relationships), never a relationship on its own.
-        if editable {
-            diagram
-                .relations
-                .retain(|relation| !selection.contains(&relation.id));
-        }
-        for id in &selection {
-            diagram.remove_table(*id);
-        }
+        delete_items(Rc::make_mut(&mut self.diagram), &selection);
         self.record(before, cx);
         cx.notify();
     }
@@ -1076,6 +1183,8 @@ impl DiagramView {
         // A drag still active at a press lost its release (e.g. outside the window): finish it as
         // released so the canvas recovers, then handle this press normally.
         self.end_drag(cx);
+        // The press takes the focus from a panel field: commit what was typed there first.
+        self.flush_panel_drafts(cx);
         if self.space_down {
             self.drag = Some(DragOp::Pan {
                 last: event.position,
@@ -1085,6 +1194,7 @@ impl DiagramView {
         }
         let world = self.world_at(event.position);
         let toggle = event.modifiers.control || event.modifiers.platform;
+        let editable = self.diagram.is_editable();
         let hit = hit_test(
             &self.diagram,
             &self.sizes,
@@ -1092,8 +1202,41 @@ impl DiagramView {
             &self.index,
             world,
             self.viewport.zoom,
-            false,
+            editable,
         );
+        if event.click_count == 2 {
+            match hit {
+                // Double-click on a table: edit its name in the panel.
+                Hit::Handle { table, .. } | Hit::Row { table, .. } | Hit::Header { table } => {
+                    self.selection = BTreeSet::from([table]);
+                    self.panel.focus_name = editable;
+                }
+                Hit::Empty if editable => self.new_table(Some(world), cx),
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        if let Hit::Handle { table, column } = hit
+            && !toggle
+            && let Some(source) = self.diagram.table(table)
+        {
+            let size = self.sizes.get(&table).copied().unwrap_or_default();
+            let start = DPoint {
+                x: source.pos.x + size.width,
+                y: source.pos.y + HEADER_HEIGHT + ROW_HEIGHT * (column as f32 + 0.5),
+            };
+            self.drag = Some(DragOp::Connect {
+                source: (table, column),
+                start,
+                current: world,
+                target: Hit::Empty,
+                pointer: event.position,
+            });
+            // Paint the window-level move/up listeners that drive the drag.
+            cx.notify();
+            return;
+        }
         match hit {
             Hit::Handle { table, .. } | Hit::Row { table, .. } | Hit::Header { table } => {
                 if toggle {
@@ -1176,7 +1319,7 @@ impl DiagramView {
             &self.index,
             self.world_at(event.position),
             self.viewport.zoom,
-            false,
+            self.diagram.is_editable(),
         );
         if self.hover != Some(hit) {
             self.hover = Some(hit);
@@ -1220,9 +1363,9 @@ impl DiagramView {
     /// Where the pointer was last seen by a Move or Marquee drag.
     fn drag_pointer(&self) -> Option<Point<Pixels>> {
         match &self.drag {
-            Some(DragOp::Move { pointer, .. }) | Some(DragOp::Marquee { pointer, .. }) => {
-                Some(*pointer)
-            }
+            Some(DragOp::Move { pointer, .. })
+            | Some(DragOp::Marquee { pointer, .. })
+            | Some(DragOp::Connect { pointer, .. }) => Some(*pointer),
             _ => None,
         }
     }
@@ -1272,6 +1415,24 @@ impl DiagramView {
                     rect_from_points(*start, world),
                 ));
                 self.selection = selection;
+            }
+            Some(DragOp::Connect {
+                current,
+                target,
+                pointer,
+                ..
+            }) => {
+                *pointer = position;
+                *current = world;
+                *target = hit_test(
+                    &self.diagram,
+                    &self.sizes,
+                    &self.edges,
+                    &self.index,
+                    world,
+                    zoom,
+                    false,
+                );
             }
             None => {}
         }
@@ -1344,18 +1505,40 @@ impl DiagramView {
             return;
         };
         self.autoscrolling = false;
-        if let DragOp::Move {
-            before, clicked, ..
-        } = drag
-        {
-            if *self.diagram == before {
-                if let Some(id) = clicked {
-                    self.selection = BTreeSet::from([id]);
+        match drag {
+            DragOp::Move {
+                before, clicked, ..
+            } => {
+                if *self.diagram == before {
+                    if let Some(id) = clicked {
+                        self.selection = BTreeSet::from([id]);
+                    }
+                    self.refresh_geometry();
+                } else {
+                    self.record(before, cx);
                 }
-                self.refresh_geometry();
-            } else {
-                self.record(before, cx);
             }
+            DragOp::Connect {
+                source: (table, column),
+                target,
+                ..
+            } => {
+                let from = self
+                    .diagram
+                    .table(table)
+                    .and_then(|source| source.columns.get(column))
+                    .map(|column| Endpoint {
+                        table,
+                        columns: vec![column.name.clone()],
+                    });
+                // A drop back on the source row itself is a cancel.
+                if let (Some(from), Some(to)) = (from, drop_target(&self.diagram, target))
+                    && from != to
+                {
+                    self.apply_edit(DiagramEdit::AddRelation { from, to }, cx);
+                }
+            }
+            DragOp::Pan { .. } | DragOp::Marquee { .. } => {}
         }
         cx.notify();
     }
@@ -1369,7 +1552,7 @@ impl DiagramView {
         match drag {
             DragOp::Move { before, .. } => self.diagram = Rc::new(before),
             DragOp::Marquee { base, .. } => self.selection = base,
-            DragOp::Pan { .. } => {}
+            DragOp::Pan { .. } | DragOp::Connect { .. } => {}
         }
         self.refresh_geometry();
         true
@@ -1481,7 +1664,7 @@ impl DiagramView {
                 "icons/new_table.svg",
                 "diagram.new_table",
                 true,
-                Box::new(cx.listener(|this, _, _, cx| this.new_table(cx))),
+                Box::new(cx.listener(|this, _, _, cx| this.new_table(None, cx))),
             ));
         } else {
             // Needs the source connection open (and its profile still saved).
@@ -1613,10 +1796,11 @@ impl DiagramView {
 }
 
 impl Render for DiagramView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         if let Some(app) = self.app.upgrade() {
             self.theme = app.read(cx).theme;
         }
+        let panel = self.render_panel(window, cx);
         let source_ready = self.source_ready;
         let theme = self.theme;
         let input = PaintInput {
@@ -1632,17 +1816,28 @@ impl Render for DiagramView {
                 }
                 _ => None,
             },
+            handles: self.diagram.is_editable(),
+            connect: match &self.drag {
+                Some(DragOp::Connect {
+                    start,
+                    current,
+                    target,
+                    ..
+                }) => Some((*start, *current, *target)),
+                _ => None,
+            },
             theme,
         };
         let bounds_cell = self.canvas_bounds.clone();
-        let mut root = div()
+        // The key context covers the canvas only, so the panel's fields keep their own keys
+        // (Delete, arrows, Escape, Space). Save is bound on the tab root (`DIAGRAM_TAB_CONTEXT`).
+        let host = div()
             .id("diagram-view")
             .key_context(DIAGRAM_CONTEXT)
             .track_focus(&self.focus)
             .flex()
             .flex_col()
             .flex_1()
-            .size_full()
             .min_w(px(0.0))
             .min_h(px(0.0))
             .on_action(cx.listener(|this, _: &DiagramUndo, _, cx| this.undo(cx)))
@@ -1677,9 +1872,6 @@ impl Render for DiagramView {
                 }),
             )
             .on_action(cx.listener(|this, _: &DiagramCancel, _, cx| this.escape(cx)))
-            .on_action(cx.listener(|this, _: &DiagramSave, _, cx| {
-                this.request_file_action(DiagramFileAction::Save, cx)
-            }))
             // Space only marks "pan with the left button"; the keystroke keeps propagating.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
                 if event.keystroke.key == "space" {
@@ -1691,8 +1883,6 @@ impl Render for DiagramView {
                     this.space_down = false;
                 }
             }))
-            .child(self.render_toolbar(source_ready, cx))
-            .children(self.render_banner(cx))
             .child(
                 div()
                     .id("diagram-canvas")
@@ -1719,6 +1909,28 @@ impl Render for DiagramView {
                         .size_full(),
                     )
                     .children(self.render_load_state(cx)),
+            );
+        let mut root = div()
+            .key_context(DIAGRAM_TAB_CONTEXT)
+            .on_action(cx.listener(|this, _: &DiagramSave, _, cx| {
+                this.request_file_action(DiagramFileAction::Save, cx)
+            }))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .size_full()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .child(self.render_toolbar(source_ready, cx))
+            .children(self.render_banner(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(host)
+                    .children(panel),
             );
         // A drag listens at the window level (capture phase), so it keeps following the pointer
         // outside the canvas and never misses the release — the grid fill handle's pattern.
@@ -1762,6 +1974,10 @@ struct PaintInput {
     selection: BTreeSet<u64>,
     hover: Option<Hit>,
     marquee: Option<DRect>,
+    /// Row side handles are shown on hover (free diagrams).
+    handles: bool,
+    /// A relationship drag: the guide line's ends (world) and what it is over.
+    connect: Option<(DPoint, DPoint, Hit)>,
     theme: Theme,
 }
 
@@ -1921,6 +2137,15 @@ fn paint_diagram(input: &PaintInput, bounds: Bounds<Pixels>, window: &mut Window
             paint_table(input, table, size, &foreign_keys, &to_px, window, cx);
         }
 
+        if let Some((start, end, _)) = input.connect {
+            let mut builder = PathBuilder::stroke(px(1.5));
+            builder.move_to(to_px(start));
+            builder.line_to(to_px(end));
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, hsla(theme.brand));
+            }
+        }
+
         if let Some(marquee) = input.marquee {
             let bounds = Bounds::from_corners(
                 to_px(marquee.origin),
@@ -2024,13 +2249,22 @@ fn paint_table(
                 Some(Hit::Row { table: id, column: row } | Hit::Handle { table: id, column: row })
                     if id == table.id && row == index
             );
-            if hovered {
+            let targeted = matches!(
+                input.connect,
+                Some((_, _, Hit::Row { table: id, column: row })) if id == table.id && row == index
+            );
+            if hovered || targeted {
+                let mut fill = hsla(theme.tree_hover_bg);
+                if targeted {
+                    fill = hsla(theme.brand);
+                    fill.a = 0.18;
+                }
                 window.paint_quad(gpui::fill(
                     Bounds {
                         origin: point(top_left.x, top),
                         size: gpui::size(box_bounds.size.width, row_height),
                     },
-                    hsla(theme.tree_hover_bg),
+                    fill,
                 ));
             }
             let marker = if column.primary_key {
@@ -2073,14 +2307,46 @@ fn paint_table(
             }
         }
     });
+    let header_target = matches!(
+        input.connect,
+        Some((_, _, Hit::Header { table: id })) if id == table.id
+    );
+    let highlighted = selected || header_target;
     window.paint_quad(quad(
         box_bounds,
         radius,
         gpui::transparent_black(),
-        px(if selected { 2.0 } else { 1.0 }),
-        hsla(if selected { theme.brand } else { theme.border }),
+        px(if highlighted { 2.0 } else { 1.0 }),
+        hsla(if highlighted {
+            theme.brand
+        } else {
+            theme.border
+        }),
         BorderStyle::Solid,
     ));
+    // The hovered row's side handle, outside the clip so it shows over the border.
+    if input.handles
+        && input.connect.is_none()
+        && zoom >= LOD_ZOOM
+        && let Some(Hit::Row { table: id, column } | Hit::Handle { table: id, column }) =
+            input.hover
+        && id == table.id
+    {
+        let centre_y = top_left.y + px((HEADER_HEIGHT + ROW_HEIGHT * (column as f32 + 0.5)) * zoom);
+        let right = top_left.x + box_bounds.size.width;
+        let handle = Bounds {
+            origin: point(right - px(HANDLE_RADIUS), centre_y - px(HANDLE_RADIUS)),
+            size: gpui::size(px(2.0 * HANDLE_RADIUS), px(2.0 * HANDLE_RADIUS)),
+        };
+        window.paint_quad(quad(
+            handle,
+            px(HANDLE_RADIUS),
+            hsla(theme.dialog_bg),
+            px(1.5),
+            hsla(theme.brand),
+            BorderStyle::Solid,
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -2303,5 +2569,55 @@ mod tests {
         let (diagram, sizes, _) = fixture();
         let rect = rect_from_points(DPoint { x: 410.0, y: 5.0 }, DPoint { x: 300.0, y: -50.0 });
         assert_eq!(tables_in_rect(&diagram, &sizes, rect), vec![2]);
+    }
+
+    #[test]
+    fn diagram_drop_target_row_header_and_empty() {
+        let (mut diagram, _, _) = fixture();
+        diagram.tables[1].columns[0].primary_key = true;
+        assert_eq!(
+            drop_target(
+                &diagram,
+                Hit::Row {
+                    table: 1,
+                    column: 1
+                }
+            ),
+            Some(Endpoint {
+                table: 1,
+                columns: vec!["b_id".into()]
+            })
+        );
+        assert_eq!(
+            drop_target(&diagram, Hit::Header { table: 2 }),
+            Some(Endpoint {
+                table: 2,
+                columns: vec!["id".into()]
+            })
+        );
+        // No primary key to target, nothing under the pointer, or an edge: cancel.
+        assert_eq!(drop_target(&diagram, Hit::Header { table: 1 }), None);
+        assert_eq!(drop_target(&diagram, Hit::Empty), None);
+        assert_eq!(drop_target(&diagram, Hit::Edge { relation: 3 }), None);
+    }
+
+    #[test]
+    fn diagram_delete_table_removes_its_relations() {
+        let (mut diagram, _, _) = fixture();
+        diagram.relations.push(rustgrid_diagram::Relation {
+            id: 3,
+            from: Endpoint {
+                table: 1,
+                columns: vec!["b_id".into()],
+            },
+            to: Endpoint {
+                table: 2,
+                columns: vec!["id".into()],
+            },
+            ..Default::default()
+        });
+        delete_items(&mut diagram, &BTreeSet::from([2]));
+        assert_eq!(diagram.tables.len(), 1);
+        assert!(diagram.relations.is_empty());
     }
 }

@@ -176,8 +176,10 @@ gpui::actions!(
     ]
 );
 
-/// Key context of a diagram tab (toolbar + canvas).
+/// Key context of a diagram tab's canvas.
 const DIAGRAM_CONTEXT: &str = "Diagram";
+/// Key context of a whole diagram tab (toolbar, canvas and panel): Save works from anywhere in it.
+const DIAGRAM_TAB_CONTEXT: &str = "DiagramTab";
 
 // Workspace-wide commands, handled on the main window's root (`WORKSPACE_CONTEXT`), so they work
 // from any pane.
@@ -2263,6 +2265,11 @@ enum DeleteConfirm {
         database_index: usize,
         schema: String,
     },
+    /// Delete several selected items (tables and relationships) of a free diagram.
+    DiagramItems {
+        view: WeakEntity<diagram_view::DiagramView>,
+        count: usize,
+    },
 }
 
 /// Which designer grid a [`DeleteConfirm::DesignRows`] confirmation applies to.
@@ -3269,6 +3276,7 @@ mod db_dialog;
 mod design;
 mod design_view;
 mod diagram;
+mod diagram_panel;
 mod diagram_view;
 mod diagram_wizard;
 mod dialogs;

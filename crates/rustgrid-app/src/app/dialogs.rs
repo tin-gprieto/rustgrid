@@ -2221,6 +2221,11 @@ impl AppView {
                 t!("database.schema_delete_confirm", name = schema.clone()).to_string(),
                 t!("database.schema_delete_button").to_string(),
             ),
+            Some(DeleteConfirm::DiagramItems { count, .. }) => (
+                t!("diagram.delete_title").to_string(),
+                t!("diagram.delete_confirm", count = count).to_string(),
+                t!("diagram.delete_button", count = count).to_string(),
+            ),
             Some(DeleteConfirm::Database { name, .. }) => (
                 t!("database.delete").to_string(),
                 t!("database.delete_message", name = name.clone()).to_string(),

@@ -100,6 +100,9 @@ Click a screenshot to view it full size.
 - **Import & export wizards** — Excel workbooks, CSV and TXT import with column mapping and
   automatic table creation; `.xlsx` / `.csv` / `.sql` / `.txt` export for a whole table or just the
   rows on screen.
+- **Diagrams** — entity-relationship diagrams: design tables and relationships from scratch, or
+  generate them from a database's foreign keys; auto-layout, routed edges, undo, and `.graphml`
+  files that yEd opens, with SVG / PNG export; see `docs/diagrams.md`.
 - **Views & routines** — edit a view, function or procedure definition, preview a view, Explain its
   SELECT, and run a function or procedure.
 - **Redis** — browse standalone, Sentinel and Cluster servers by namespace; every key opens on its

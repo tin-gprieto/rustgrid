@@ -268,6 +268,9 @@ impl AppView {
                 database_index,
                 schema,
             } => self.delete_schema(connection_index, database_index, schema, cx),
+            DeleteConfirm::DiagramItems { view, .. } => {
+                let _ = view.update(cx, |view, cx| view.delete_selection_now(cx));
+            }
         }
         cx.notify();
     }
