@@ -77,6 +77,12 @@ pub struct Theme {
     pub cell_edit_bg: u32,
     /// A diagram note's background.
     pub note_bg: u32,
+    /// The diagram canvas behind the tables, a step darker than the table faces for contrast.
+    pub diagram_bg: u32,
+    /// The diagram canvas's minor grid lines.
+    pub diagram_grid: u32,
+    /// The diagram canvas's major grid lines (every fifth line).
+    pub diagram_grid_major: u32,
     pub grid_selection_bg: u32,
     pub grid_selection_text: u32,
     pub dialog_bg: u32,
@@ -157,6 +163,9 @@ impl Theme {
             row_alt_bg: 0xfafafa,
             cell_edit_bg: 0xfef9c3,
             note_bg: 0xfef9c3,
+            diagram_bg: 0xececef,
+            diagram_grid: 0xdfdfe3,
+            diagram_grid_major: 0xcfcfd5,
             grid_selection_bg: 0x3b82f6,
             grid_selection_text: 0xffffff,
             dialog_bg: 0xffffff,
@@ -218,6 +227,9 @@ impl Theme {
             row_alt_bg: 0x0c0c0e,
             cell_edit_bg: 0x4a3f1c,
             note_bg: 0x453a12,
+            diagram_bg: 0x1c1c20,
+            diagram_grid: 0x27272c,
+            diagram_grid_major: 0x34343a,
             grid_selection_bg: 0x2563eb,
             grid_selection_text: 0xfafafa,
             dialog_bg: 0x09090b,
