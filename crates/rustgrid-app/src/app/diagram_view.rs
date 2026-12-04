@@ -14,6 +14,7 @@ use rustgrid_diagram::{
 };
 
 use super::diagram::DiagramFileAction;
+use super::diagram_wizard::DiagramLoadRequest;
 use super::*;
 
 /// The zoom range (10%–400%).
@@ -534,6 +535,17 @@ pub(super) struct DiagramView {
     revision: u64,
     /// What reading the file skipped, shown in a dismissable banner above the canvas.
     banner: Vec<String>,
+    /// The banner's tooltip (the tables that failed to load, with their errors).
+    banner_details: Option<String>,
+    /// A database diagram loading its tables: `(done, total)`.
+    loading: Option<(usize, usize)>,
+    /// Nothing of a database diagram loaded: the error shown with Retry.
+    load_error: Option<String>,
+    /// What a database diagram loaded, for Retry.
+    load_request: Option<DiagramLoadRequest>,
+    /// A database diagram's connection is open and its profile saved (pushed by the app, which
+    /// renders this view cached): Add/Remove Tables is enabled.
+    source_ready: bool,
 }
 
 impl DiagramView {
@@ -568,6 +580,11 @@ impl DiagramView {
             restored_unsaved: false,
             revision: 0,
             banner: Vec::new(),
+            banner_details: None,
+            loading: None,
+            load_error: None,
+            load_request: None,
+            source_ready: false,
         };
         view.reroute(cx);
         view
@@ -639,7 +656,97 @@ impl DiagramView {
 
     pub(super) fn set_banner(&mut self, lines: Vec<String>, cx: &mut Context<'_, Self>) {
         self.banner = lines;
+        self.banner_details = None;
         cx.notify();
+    }
+
+    /// Report the tables that failed to load in the banner (their errors on hover).
+    pub(super) fn set_load_failures(
+        &mut self,
+        failures: &[(String, String)],
+        cx: &mut Context<'_, Self>,
+    ) {
+        if failures.is_empty() {
+            return;
+        }
+        let tables: Vec<&str> = failures.iter().map(|(name, _)| name.as_str()).collect();
+        self.banner = vec![
+            t!(
+                "diagram.tables_failed",
+                count = failures.len(),
+                tables = tables.join(", ")
+            )
+            .to_string(),
+        ];
+        self.banner_details = Some(
+            failures
+                .iter()
+                .map(|(name, error)| format!("{name}: {error}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        cx.notify();
+    }
+
+    pub(super) fn set_loading(
+        &mut self,
+        loading: Option<(usize, usize)>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.loading = loading;
+        cx.notify();
+    }
+
+    pub(super) fn set_load_error(&mut self, error: Option<String>, cx: &mut Context<'_, Self>) {
+        self.load_error = error;
+        cx.notify();
+    }
+
+    pub(super) fn set_source_ready(&mut self, ready: bool, cx: &mut Context<'_, Self>) {
+        if self.source_ready != ready {
+            self.source_ready = ready;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_load_request(&mut self, request: DiagramLoadRequest) {
+        self.load_request = Some(request);
+    }
+
+    pub(super) fn load_request(&self) -> Option<&DiagramLoadRequest> {
+        self.load_request.as_ref()
+    }
+
+    /// A database diagram finished loading: show it (laid out already) and fit it. Not an undo
+    /// step: it is how the tab opens.
+    pub(super) fn install_loaded(&mut self, diagram: Diagram, cx: &mut Context<'_, Self>) {
+        self.diagram = Rc::new(diagram);
+        self.load_error = None;
+        self.after_model_change(cx);
+        self.fit(cx);
+    }
+
+    /// Add/Remove Tables: replace the diagram with `next` as one history entry.
+    pub(super) fn apply_membership(&mut self, next: Diagram, cx: &mut Context<'_, Self>) {
+        self.cancel_drag();
+        let before = (*self.diagram).clone();
+        self.diagram = Rc::new(next);
+        self.record(before, cx);
+    }
+
+    /// Ask the app for Add/Remove Tables or Retry. Deferred like the file actions.
+    fn request_source_action(&self, retry: bool, cx: &mut Context<'_, Self>) {
+        let app = self.app.clone();
+        let view = cx.entity();
+        cx.defer(move |cx| {
+            let _ = app.update(cx, |app, cx| {
+                if retry {
+                    app.retry_database_diagram(&view, cx);
+                } else {
+                    app.open_diagram_membership(&view, cx);
+                }
+            });
+        });
     }
 
     /// Ask the app to save / export this tab. Deferred: the app reads this view, which is still
@@ -908,10 +1015,15 @@ impl DiagramView {
         }
         let before = (*self.diagram).clone();
         let selection = std::mem::take(&mut self.selection);
+        let editable = self.diagram.is_editable();
         let diagram = Rc::make_mut(&mut self.diagram);
-        diagram
-            .relations
-            .retain(|relation| !selection.contains(&relation.id));
+        // A database diagram mirrors its foreign keys: Delete only takes tables off it (with
+        // their relationships), never a relationship on its own.
+        if editable {
+            diagram
+                .relations
+                .retain(|relation| !selection.contains(&relation.id));
+        }
         for id in &selection {
             diagram.remove_table(*id);
         }
@@ -1263,7 +1375,7 @@ impl DiagramView {
         true
     }
 
-    fn render_toolbar(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render_toolbar(&self, source_ready: bool, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let theme = self.theme;
         let item = |id: &'static str,
                     icon: &'static str,
@@ -1371,6 +1483,15 @@ impl DiagramView {
                 true,
                 Box::new(cx.listener(|this, _, _, cx| this.new_table(cx))),
             ));
+        } else {
+            // Needs the source connection open (and its profile still saved).
+            bar = bar.child(ui::toolbar_separator(theme)).child(item(
+                "diagram-add-remove-tables",
+                "icons/tables.svg",
+                "diagram.add_remove_tables",
+                source_ready && self.loading.is_none(),
+                Box::new(cx.listener(|this, _, _, cx| this.request_source_action(false, cx))),
+            ));
         }
         bar
     }
@@ -1413,7 +1534,10 @@ impl DiagramView {
                         .min_w(px(0.0))
                         .max_h(px(96.0))
                         .overflow_y_scroll()
-                        .children(self.banner.iter().map(|line| div().child(line.clone()))),
+                        .children(self.banner.iter().map(|line| div().child(line.clone())))
+                        .when_some(self.banner_details.clone(), |lines, details| {
+                            lines.tooltip(ui::text_tooltip(details))
+                        }),
                 )
                 .child(
                     div()
@@ -1435,11 +1559,65 @@ impl DiagramView {
     }
 }
 
+impl DiagramView {
+    /// Over the canvas: "Loading… n/N" while a database diagram loads, or its error with Retry.
+    fn render_load_state(&self, cx: &mut Context<'_, Self>) -> Option<impl IntoElement> {
+        let theme = self.theme;
+        let overlay = || {
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .occlude()
+                .bg(rgb(theme.editor_bg))
+                .text_size(px(13.0))
+                .text_color(rgb(theme.text_muted))
+        };
+        if let Some((done, total)) = self.loading {
+            return Some(
+                overlay()
+                    .child(t!("diagram.loading", done = done, total = total).to_string())
+                    .into_any_element(),
+            );
+        }
+        let error = self.load_error.clone()?;
+        Some(
+            overlay()
+                .child(
+                    svg()
+                        .path("icons/warning.svg")
+                        .size(px(24.0))
+                        .text_color(rgb(theme.warning)),
+                )
+                .child(
+                    div()
+                        .max_w(px(520.0))
+                        .text_center()
+                        .text_color(rgb(theme.text))
+                        .child(error),
+                )
+                .child(ui::button(
+                    "diagram-retry",
+                    t!("diagram.retry").to_string(),
+                    ButtonKind::Default,
+                    theme,
+                    cx.listener(|this, _, _, cx| this.request_source_action(true, cx)),
+                ))
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for DiagramView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         if let Some(app) = self.app.upgrade() {
             self.theme = app.read(cx).theme;
         }
+        let source_ready = self.source_ready;
         let theme = self.theme;
         let input = PaintInput {
             diagram: self.diagram.clone(),
@@ -1513,7 +1691,7 @@ impl Render for DiagramView {
                     this.space_down = false;
                 }
             }))
-            .child(self.render_toolbar(cx))
+            .child(self.render_toolbar(source_ready, cx))
             .children(self.render_banner(cx))
             .child(
                 div()
@@ -1539,7 +1717,8 @@ impl Render for DiagramView {
                             move |bounds, (), window, cx| paint_diagram(&input, bounds, window, cx),
                         )
                         .size_full(),
-                    ),
+                    )
+                    .children(self.render_load_state(cx)),
             );
         // A drag listens at the window level (capture phase), so it keeps following the pointer
         // outside the canvas and never misses the release — the grid fill handle's pattern.

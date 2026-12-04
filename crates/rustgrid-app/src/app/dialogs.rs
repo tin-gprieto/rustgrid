@@ -61,6 +61,8 @@ impl AppView {
             Some(DialogKind::DiagramName)
         } else if self.diagram_export_dialog.is_some() {
             Some(DialogKind::DiagramExport)
+        } else if self.diagram_wizard.is_some() {
+            Some(DialogKind::DiagramWizard)
         } else if self.error_dialog.is_some() {
             Some(DialogKind::Error)
         } else if self.delete_confirm.is_some() {
@@ -94,6 +96,7 @@ impl AppView {
             Some(DialogKind::KeyTtl) => self.open_key_ttl_dialog(window, cx),
             Some(DialogKind::DiagramName) => self.open_diagram_name_dialog(window, cx),
             Some(DialogKind::DiagramExport) => self.open_diagram_export_dialog(window, cx),
+            Some(DialogKind::DiagramWizard) => self.open_diagram_wizard_dialog(window, cx),
             None => {}
         }
     }

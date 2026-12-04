@@ -16,8 +16,16 @@ use rustgrid_diagram::graphml::{self, ReadResult, ReadWarning};
 use rustgrid_diagram::{Diagram, Origin, Routes, SvgColors, SvgFont, SvgStyle};
 
 use super::diagram_view::{DiagramView, route_options, table_sizes};
+use super::diagram_wizard::{
+    DiagramLoadRequest, apply_table_membership, join_table, related_tables, split_table,
+};
 use super::dialogs::{DIALOG_ENTRANCE, take_dialog_focus};
 use super::*;
+use rustgrid_core::TableSchema;
+use rustgrid_diagram::{LayoutOptions, SchemaEntry};
+
+/// How many table definitions a database diagram loads at once.
+const SCHEMA_CONCURRENCY: usize = 4;
 
 /// How many files the Design menu's Recent section lists.
 pub(super) const RECENT_DIAGRAMS: usize = 8;
@@ -424,6 +432,248 @@ impl AppView {
             DiagramFileAction::SaveAs => self.save_diagram(index, true, cx),
             DiagramFileAction::Export => self.open_diagram_export(index, cx),
         }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Database diagrams
+    // -----------------------------------------------------------------------------------------
+
+    /// The connection-tree index of a database diagram's source, while its profile exists and
+    /// the connection is open. `None` disables Add/Remove Tables.
+    pub(super) fn diagram_source_connection(&self, origin: &Origin) -> Option<usize> {
+        let Origin::Database { profile_id, .. } = origin else {
+            return None;
+        };
+        let index = self
+            .connections
+            .iter()
+            .position(|node| &node.profile.id == profile_id)?;
+        self.connection_arc(index).map(|_| index)
+    }
+
+    /// The wizard's Create: open the tab right away (with the loading overlay) and load it.
+    pub(super) fn create_database_diagram(
+        &mut self,
+        request: DiagramLoadRequest,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let source = match &request.schema {
+            Some(schema) => format!("{}.{schema}", request.database),
+            None => request.database.clone(),
+        };
+        let name = t!("diagram.database_title", source = source).to_string();
+        let origin = Origin::Database {
+            profile_id: request.profile_id.clone(),
+            database: request.database.clone(),
+            schema: request.schema.clone(),
+        };
+        let view = self.push_diagram_tab(None, Diagram::new(name, origin), cx);
+        self.activate_diagram(self.diagrams.len() - 1, cx);
+        self.load_database_diagram(view, request, false, cx);
+    }
+
+    /// Add/Remove Tables confirmed: apply the new membership as one undo step.
+    pub(super) fn update_database_diagram(
+        &mut self,
+        view: Entity<DiagramView>,
+        request: DiagramLoadRequest,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.load_database_diagram(view, request, true, cx);
+    }
+
+    /// The error state's Retry: load the tab's last request again.
+    pub(super) fn retry_database_diagram(
+        &mut self,
+        view: &Entity<DiagramView>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(request) = view.read(cx).load_request().cloned() {
+            self.load_database_diagram(view.clone(), request, false, cx);
+        }
+    }
+
+    /// Load the requested table definitions (four at a time, on the runtime) and build the
+    /// diagram from them: a new tab gets a laid-out diagram (or the error state when nothing
+    /// loaded), Add/Remove Tables (`edit`) one history entry. Failed tables go to the banner.
+    fn load_database_diagram(
+        &mut self,
+        view: Entity<DiagramView>,
+        request: DiagramLoadRequest,
+        edit: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let connection = self
+            .connections
+            .iter()
+            .position(|node| node.profile.id == request.profile_id)
+            .and_then(|index| self.connection_arc(index));
+        if !edit {
+            view.update(cx, |view, _| view.set_load_request(request.clone()));
+        }
+        let Some(connection) = connection else {
+            if !edit {
+                view.update(cx, |view, cx| {
+                    view.set_load_error(Some(t!("diagram.not_connected").to_string()), cx)
+                });
+            }
+            return;
+        };
+        let schema_engine = request.schema_engine;
+        let keep_of = move |names: &[String]| -> BTreeSet<(Option<String>, String)> {
+            names
+                .iter()
+                .map(|name| split_table(name, schema_engine))
+                .collect()
+        };
+        if edit {
+            // Removals alone need no definition: apply them right away.
+            let current: BTreeSet<String> = view
+                .read(cx)
+                .diagram()
+                .tables
+                .iter()
+                .map(|table| {
+                    if request.schema_engine {
+                        join_table(table.schema.as_deref(), &table.name)
+                    } else {
+                        table.name.clone()
+                    }
+                })
+                .collect();
+            if !request.include_related && request.tables.iter().all(|name| current.contains(name))
+            {
+                let keep = keep_of(&request.tables);
+                view.update(cx, |view, cx| {
+                    let next = apply_table_membership(view.diagram(), &keep, Vec::new());
+                    view.apply_membership(next, cx);
+                });
+                return;
+            }
+        }
+
+        let runtime = self.runtime.clone();
+        let weak_view = view.downgrade();
+        let names = request.tables.clone();
+        view.update(cx, |view, cx| {
+            view.set_load_error(None, cx);
+            view.set_loading(Some((0, names.len())), cx);
+        });
+        cx.spawn(async move |_this, cx| {
+            let total = names.len();
+            let mut results = load_table_schemas(
+                &runtime,
+                &connection,
+                &request.database,
+                names,
+                (0, total),
+                &weak_view,
+                cx,
+            )
+            .await;
+            if request.include_related {
+                let loaded: Vec<(String, TableSchema)> = results
+                    .iter()
+                    .filter_map(|(name, result)| {
+                        result
+                            .as_ref()
+                            .ok()
+                            .map(|schema| (name.clone(), schema.clone()))
+                    })
+                    .collect();
+                let selected: BTreeSet<String> =
+                    results.iter().map(|(name, _)| name.clone()).collect();
+                let extra = related_tables(
+                    &loaded,
+                    request.schema_engine,
+                    &request.available,
+                    &selected,
+                );
+                if !extra.is_empty() {
+                    let progress = (total, total + extra.len());
+                    let more = load_table_schemas(
+                        &runtime,
+                        &connection,
+                        &request.database,
+                        extra,
+                        progress,
+                        &weak_view,
+                        cx,
+                    )
+                    .await;
+                    results.extend(more);
+                }
+            }
+
+            let attempted: Vec<String> = results.iter().map(|(name, _)| name.clone()).collect();
+            let mut entries: Vec<SchemaEntry> = Vec::new();
+            let mut failures: Vec<(String, String)> = Vec::new();
+            for (name, result) in results {
+                match result {
+                    Ok(definition) => {
+                        let (schema, table) = split_table(&name, request.schema_engine);
+                        entries.push((schema, table, definition));
+                    }
+                    Err(error) => failures.push((name, error)),
+                }
+            }
+
+            if edit {
+                let keep = keep_of(&attempted);
+                let _ = weak_view.update(cx, |view, cx| {
+                    view.set_loading(None, cx);
+                    let next = apply_table_membership(view.diagram(), &keep, entries);
+                    view.apply_membership(next, cx);
+                    view.set_load_failures(&failures, cx);
+                });
+                return;
+            }
+
+            if entries.is_empty() {
+                let error = failures
+                    .first()
+                    .map(|(_, error)| error.clone())
+                    .unwrap_or_default();
+                let _ = weak_view.update(cx, |view, cx| {
+                    view.set_loading(None, cx);
+                    view.set_load_error(
+                        Some(t!("diagram.load_failed", error = error).to_string()),
+                        cx,
+                    );
+                });
+                return;
+            }
+
+            let Ok(Some((name, origin))) = weak_view.update(cx, |view, _| {
+                let diagram = view.diagram();
+                Some((diagram.name.clone(), diagram.origin.clone()))
+            }) else {
+                return;
+            };
+            let built = runtime
+                .spawn_blocking(move || {
+                    let mut diagram = rustgrid_diagram::from_schemas(origin, entries);
+                    diagram.name = name;
+                    let sizes = table_sizes(&diagram);
+                    rustgrid_diagram::layout(&mut diagram, &sizes, &LayoutOptions::default());
+                    diagram
+                })
+                .await;
+            let _ = weak_view.update(cx, |view, cx| {
+                view.set_loading(None, cx);
+                match built {
+                    Ok(diagram) => {
+                        view.install_loaded(diagram, cx);
+                        view.set_load_failures(&failures, cx);
+                    }
+                    Err(error) => view.set_load_error(
+                        Some(t!("diagram.load_failed", error = error.to_string()).to_string()),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1128,7 +1378,7 @@ impl AppView {
     // Design menu
     // -----------------------------------------------------------------------------------------
 
-    /// The ribbon's Design menu: New Design, Relationships from a Database… (Stage 6), Open
+    /// The ribbon's Design menu: New Design, Relationships from a Database…, Open
     /// Design…, then the Recent files.
     pub(super) fn render_design_menu(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let theme = self.theme;
@@ -1143,9 +1393,10 @@ impl AppView {
                 t!("diagram.new").to_string(),
                 cx.listener(|this, _event, _window, cx| this.open_new_diagram(cx)),
             ))
-            .child(self.context_item_disabled(
+            .child(self.context_item(
                 "design-from-database",
                 t!("diagram.from_database").to_string(),
+                cx.listener(|this, _event, _window, cx| this.open_diagram_wizard(cx)),
             ))
             .child(self.context_item(
                 "design-open",
@@ -1198,6 +1449,45 @@ impl AppView {
                     .child(items),
             )
     }
+}
+
+/// Load the definitions of `names`, [`SCHEMA_CONCURRENCY`] at a time on the runtime, showing
+/// `done/total` on the tab as each one lands. `progress` is where the count starts.
+async fn load_table_schemas(
+    runtime: &Arc<Runtime>,
+    connection: &Arc<dyn Connection>,
+    database: &str,
+    names: Vec<String>,
+    progress: (usize, usize),
+    view: &WeakEntity<DiagramView>,
+    cx: &mut gpui::AsyncApp,
+) -> Vec<(String, Result<TableSchema, String>)> {
+    let (mut done, total) = progress;
+    let mut results = Vec::with_capacity(names.len());
+    for chunk in names.chunks(SCHEMA_CONCURRENCY) {
+        let handles: Vec<_> = chunk
+            .iter()
+            .map(|name| {
+                let connection = connection.clone();
+                let database = database.to_string();
+                let table = name.clone();
+                let handle =
+                    runtime.spawn(async move { connection.table_schema(&database, &table).await });
+                (name.clone(), handle)
+            })
+            .collect();
+        for (name, handle) in handles {
+            let result = match handle.await {
+                Ok(Ok(schema)) => Ok(schema),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            results.push((name, result));
+            done += 1;
+            let _ = view.update(cx, |view, cx| view.set_loading(Some((done, total)), cx));
+        }
+    }
+    results
 }
 
 /// A dialog footer with Cancel and OK.

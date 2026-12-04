@@ -2317,6 +2317,8 @@ enum DialogKind {
     DiagramName,
     /// A diagram's Export options.
     DiagramExport,
+    /// Relationships from a Database (and a database diagram's Add/Remove Tables).
+    DiagramWizard,
 }
 
 /// A transient notification queued by a path that has no `Window`, flushed through `Root` on the
@@ -2571,6 +2573,8 @@ pub struct AppView {
     diagram_name_input: Option<Entity<TextInput>>,
     /// The diagram Export options dialog.
     diagram_export_dialog: Option<diagram::DiagramExportDialog>,
+    /// The Relationships from a Database wizard (also Add/Remove Tables).
+    diagram_wizard: Option<diagram_wizard::DiagramWizard>,
     /// The ribbon's Design menu is open, anchored under the Design button (its window bounds).
     design_menu_open: bool,
     design_menu_anchor: Rc<RefCell<Bounds<Pixels>>>,
@@ -3266,6 +3270,7 @@ mod design;
 mod design_view;
 mod diagram;
 mod diagram_view;
+mod diagram_wizard;
 mod dialogs;
 mod dump;
 mod export;
@@ -3575,6 +3580,7 @@ impl AppView {
             diagram_name_dialog: None,
             diagram_name_input: None,
             diagram_export_dialog: None,
+            diagram_wizard: None,
             design_menu_open: false,
             design_menu_anchor: Rc::new(RefCell::new(Bounds::default())),
             query_files,

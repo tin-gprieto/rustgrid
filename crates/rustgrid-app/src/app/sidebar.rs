@@ -112,7 +112,7 @@ fn split_schema(name: &str) -> Option<(String, &str)> {
 /// Read from the live node, not from a snapshot, so a search can see every object without cloning
 /// the ones it will not show. Empty when no object is schema-qualified, which keeps schema-less
 /// engines (MySQL/SQLite) on the flat database → category tree.
-fn database_schemas(database: &DatabaseNode) -> Vec<String> {
+pub(super) fn database_schemas(database: &DatabaseNode) -> Vec<String> {
     let mut names: BTreeSet<String> = BTreeSet::new();
     if let Loadable::Loaded(tables) = &database.tables {
         for table in tables {

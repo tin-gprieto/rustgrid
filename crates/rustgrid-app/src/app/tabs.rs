@@ -184,6 +184,12 @@ impl AppView {
                 .active_diagram
                 .and_then(|index| self.diagrams.get(index))
             {
+                // The view is cached: tell it when its source connection opens or closes.
+                let ready = self
+                    .diagram_source_connection(&tab.view.read(cx).diagram().origin)
+                    .is_some();
+                tab.view
+                    .update(cx, |view, cx| view.set_source_ready(ready, cx));
                 tab.view
                     .clone()
                     .cached(cached_style(|d| {
