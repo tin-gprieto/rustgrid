@@ -1994,7 +1994,7 @@ impl Render for DiagramView {
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_hidden()
-                    .bg(rgb(theme.editor_bg))
+                    .bg(rgb(theme.diagram_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event, window, cx| this.left_down(event, window, cx)),
@@ -2150,6 +2150,67 @@ fn end_mark(
 }
 
 /// Paint the visible part of the diagram: edges first, then the boxes, then the marquee.
+/// World units between two minor grid lines.
+const GRID_STEP: f32 = 20.0;
+/// Every this many minor lines is a major line.
+const GRID_MAJOR_EVERY: i64 = 5;
+/// Minor lines closer than this many pixels are not drawn (zoomed far out).
+const GRID_MIN_SPACING: f32 = 8.0;
+
+/// The grid lines crossing the screen span `0..extent` along one axis: each line's screen
+/// coordinate and whether it is a major line. Minor lines are left out when the zoom packs them
+/// closer than `GRID_MIN_SPACING`, so a zoomed-out canvas keeps only the major lines.
+fn grid_lines(offset: f32, zoom: f32, extent: f32) -> Vec<(f32, bool)> {
+    let spacing = GRID_STEP * zoom;
+    if spacing <= 0.0 || extent <= 0.0 {
+        return Vec::new();
+    }
+    let minor = spacing >= GRID_MIN_SPACING;
+    let first = (offset / GRID_STEP).floor() as i64;
+    let last = ((offset + extent / zoom) / GRID_STEP).ceil() as i64;
+    (first..=last)
+        .filter_map(|index| {
+            let major = index.rem_euclid(GRID_MAJOR_EVERY) == 0;
+            if !major && !minor {
+                return None;
+            }
+            let screen = (index as f32 * GRID_STEP - offset) * zoom;
+            (0.0..extent).contains(&screen).then_some((screen, major))
+        })
+        .collect()
+}
+
+/// The canvas's square grid, painted under everything else and moving with the viewport.
+fn paint_grid(viewport: Viewport, bounds: Bounds<Pixels>, theme: &Theme, window: &mut Window) {
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let color = |major: bool| {
+        hsla(if major {
+            theme.diagram_grid_major
+        } else {
+            theme.diagram_grid
+        })
+    };
+    for (x, major) in grid_lines(viewport.offset.x, viewport.zoom, width) {
+        window.paint_quad(gpui::fill(
+            Bounds::new(
+                point(bounds.origin.x + px(x.floor()), bounds.origin.y),
+                size(px(1.0), bounds.size.height),
+            ),
+            color(major),
+        ));
+    }
+    for (y, major) in grid_lines(viewport.offset.y, viewport.zoom, height) {
+        window.paint_quad(gpui::fill(
+            Bounds::new(
+                point(bounds.origin.x, bounds.origin.y + px(y.floor())),
+                size(bounds.size.width, px(1.0)),
+            ),
+            color(major),
+        ));
+    }
+}
+
 fn paint_diagram(input: &PaintInput, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     let theme = input.theme;
     let viewport = input.viewport;
@@ -2199,6 +2260,7 @@ fn paint_diagram(input: &PaintInput, bounds: Bounds<Pixels>, window: &mut Window
         .collect();
 
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        paint_grid(viewport, bounds, &theme, window);
         for (relation, points) in input.edges.iter() {
             if points.len() < 2 || !intersects(polyline_bounds(points), visible_edges) {
                 continue;
@@ -2529,6 +2591,32 @@ mod tests {
 
     fn close(a: DPoint, b: DPoint) -> bool {
         (a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3
+    }
+
+    #[test]
+    fn diagram_grid_lines_follow_the_viewport() {
+        // 100% zoom, no offset: a line every 20px, every fifth one major.
+        let lines = grid_lines(0.0, 1.0, 100.0);
+        assert_eq!(
+            lines,
+            vec![
+                (0.0, true),
+                (20.0, false),
+                (40.0, false),
+                (60.0, false),
+                (80.0, false)
+            ]
+        );
+        // Panning by half a cell shifts every line by half a cell.
+        let shifted = grid_lines(10.0, 1.0, 60.0);
+        assert_eq!(shifted.first(), Some(&(10.0, false)));
+        // A negative offset still marks world multiples of 100 as major.
+        assert!(grid_lines(-100.0, 1.0, 10.0).contains(&(0.0, true)));
+        // Zoomed far out, the minor lines are dropped and only major ones remain.
+        let far = grid_lines(0.0, 0.2, 400.0);
+        assert!(!far.is_empty());
+        assert!(far.iter().all(|(_, major)| *major));
+        assert!(far.iter().all(|(x, _)| (0.0..400.0).contains(x)));
     }
 
     #[test]
