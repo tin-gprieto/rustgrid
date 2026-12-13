@@ -911,6 +911,7 @@ impl AppView {
                 self.active_grid = None;
                 self.active_query = None;
                 self.active_design = None;
+                self.active_diagram = None;
             } else {
                 let existing = self.object_pane.as_ref().map(|pane| {
                     let pane = pane.read(cx);
@@ -935,6 +936,7 @@ impl AppView {
                 self.active_grid = None;
                 self.active_query = None;
                 self.active_design = None;
+                self.active_diagram = None;
             }
         }
 
@@ -1020,6 +1022,7 @@ impl AppView {
         self.active_grid = None;
         self.active_query = None;
         self.active_design = None;
+        self.active_diagram = None;
         cx.notify();
     }
 
@@ -1202,6 +1205,7 @@ impl AppView {
             self.active_grid = None;
             self.active_query = None;
             self.active_design = None;
+            self.active_diagram = None;
             self.saved_query_selected = None;
             self.query_selection.clear();
             self.main_tab = MainTab::Backups;
@@ -1215,6 +1219,7 @@ impl AppView {
         self.active_grid = None;
         self.active_query = None;
         self.active_design = None;
+        self.active_diagram = None;
         match category {
             Category::Tables => self.main_tab = MainTab::Tables,
             Category::Views => self.main_tab = MainTab::Views,
@@ -1393,6 +1398,7 @@ impl AppView {
         self.active_grid = None;
         self.active_query = None;
         self.active_design = None;
+        self.active_diagram = None;
         cx.notify();
     }
 
@@ -2156,6 +2162,7 @@ impl AppView {
         self.active_grid = index;
         self.active_query = None;
         self.active_design = None;
+        self.active_diagram = None;
         // The grid takes the keyboard focus, so arrows / Tab work right after a tab switch.
         self.grid_focus_pending = index.is_some();
         // The toolbar section follows the tab: Tables for a table, Views for a view.

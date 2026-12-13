@@ -20,6 +20,7 @@ const PRESERVE_OBJECT_SEARCH_SINCE: u32 = 14;
 const QUERIES_VERSION: u32 = 1;
 const QUERIES_FILE: &str = "queries.json";
 const QUERIES_DIR: &str = "queries";
+const DIAGRAMS_DIR: &str = "diagrams";
 const BACKUPS_VERSION: u32 = 1;
 const BACKUPS_FILE: &str = "backups.json";
 const TRANSFERS_VERSION: u32 = 1;
@@ -58,6 +59,24 @@ pub struct WorkspaceSession {
     /// The database whose objects the object list showed (Navicat's current database).
     #[serde(default)]
     pub current_database: Option<SessionDatabase>,
+    /// The diagram ("Design") tabs, in tab order.
+    #[serde(default)]
+    pub diagrams: Vec<SessionDiagram>,
+    /// The diagram that was shown, an index into `diagrams` (kept apart from `active`).
+    #[serde(default)]
+    pub active_diagram: Option<usize>,
+}
+
+/// One diagram tab of a [`WorkspaceSession`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDiagram {
+    /// The `.graphml` the tab is bound to; `None` for a diagram never saved.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// The diagram's unsaved GraphML text ("hot exit"); `None` when the file is current, so the
+    /// tab reloads from `path`. The undo history is not kept.
+    #[serde(default)]
+    pub unsaved_graphml: Option<String>,
 }
 
 /// A database of a [`WorkspaceSession`], by its connection's profile id and its name.
@@ -384,6 +403,9 @@ struct SettingsFile {
     /// Where the updater checks and downloads from (`"github"` or `"cnb"`).
     #[serde(default)]
     update_source: UpdateSource,
+    /// The Design menu's Recent list, newest first. Older files have none.
+    #[serde(default)]
+    recent_diagrams: Vec<PathBuf>,
     /// Version 11's 运行 keystroke. Read so an upgrade keeps it (folded into `shortcuts`), never
     /// written.
     #[serde(default, skip_serializing)]
@@ -535,6 +557,8 @@ pub struct AppSettings {
     /// Where the updater checks for and downloads a new release: GitHub (canonical) or CNB (the
     /// mirror for networks that cannot reach GitHub reliably).
     pub update_source: UpdateSource,
+    /// The most recently opened or saved diagram files, newest first (the Design menu's Recent).
+    pub recent_diagrams: Vec<PathBuf>,
 }
 
 impl Default for AppSettings {
@@ -573,6 +597,7 @@ impl Default for AppSettings {
             max_statements_per_run: DEFAULT_MAX_STATEMENTS,
             stop_on_error: false,
             update_source: UpdateSource::default(),
+            recent_diagrams: Vec::new(),
         }
     }
 }
@@ -879,6 +904,18 @@ impl ConfigStore {
         path.join(format!("{}.sql", sanitize_component(name)))
     }
 
+    /// The default folder for diagrams (`<root>/diagrams`): an unbound diagram is saved here and
+    /// Open Design… starts here. A diagram can be saved anywhere else too.
+    pub fn diagram_dir(&self) -> PathBuf {
+        self.root.join(DIAGRAMS_DIR)
+    }
+
+    /// The file a diagram named `name` is saved to under [`Self::diagram_dir`].
+    pub fn diagram_file_path(&self, name: &str) -> PathBuf {
+        self.diagram_dir()
+            .join(format!("{}.graphml", sanitize_component(name)))
+    }
+
     /// The folder holding group queries, one subfolder per connection-tree group.
     pub fn group_queries_dir(&self) -> PathBuf {
         self.queries_dir().join("_groups")
@@ -1025,6 +1062,7 @@ impl ConfigStore {
             max_statements_per_run: file.max_statements_per_run,
             stop_on_error: file.stop_on_error,
             update_source: file.update_source,
+            recent_diagrams: file.recent_diagrams,
         })
     }
 
@@ -1065,6 +1103,7 @@ impl ConfigStore {
             max_statements_per_run: settings.max_statements_per_run,
             stop_on_error: settings.stop_on_error,
             update_source: settings.update_source,
+            recent_diagrams: settings.recent_diagrams.clone(),
             run_shortcut: None,
             run_selected_shortcut: None,
         };
@@ -1415,6 +1454,7 @@ mod tests {
                 connection_id: "conn-1".to_string(),
                 database: "shop".to_string(),
             }),
+            ..Default::default()
         };
         let json = serde_json::to_string(&SessionFile {
             version: SESSION_VERSION,
@@ -1426,6 +1466,87 @@ mod tests {
 
         let minimal: SessionFile = serde_json::from_str(r#"{ "version": 1 }"#).expect("minimal");
         assert_eq!(minimal.session, WorkspaceSession::default());
+    }
+
+    #[test]
+    fn a_session_diagram_keeps_its_unsaved_graphml() {
+        let session = WorkspaceSession {
+            diagrams: vec![
+                SessionDiagram {
+                    path: Some(PathBuf::from("/tmp/shop.graphml")),
+                    unsaved_graphml: None,
+                },
+                SessionDiagram {
+                    path: None,
+                    unsaved_graphml: Some("<graphml>unsaved</graphml>".to_string()),
+                },
+            ],
+            active_diagram: Some(1),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&SessionFile {
+            version: SESSION_VERSION,
+            session: session.clone(),
+        })
+        .expect("serialize");
+        let back: SessionFile = serde_json::from_str(&json).expect("parse");
+        assert_eq!(back.session, session);
+        assert_eq!(
+            back.session.diagrams[1].unsaved_graphml.as_deref(),
+            Some("<graphml>unsaved</graphml>")
+        );
+
+        // A session written before diagrams existed loads with none.
+        let old: SessionFile = serde_json::from_str(r#"{ "version": 1 }"#).expect("pre-diagram");
+        assert!(old.session.diagrams.is_empty());
+        assert_eq!(old.session.active_diagram, None);
+    }
+
+    #[test]
+    fn settings_from_the_previous_version_load_with_no_recent_diagrams() {
+        let root = std::env::temp_dir().join(format!(
+            "rustgrid-settings-v18-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir_all(&root).expect("temp dir");
+        let store = ConfigStore::with_root(&root);
+        fs::write(store.settings_path(), r#"{ "version": 18 }"#).expect("write v18");
+        let settings = store.load_settings().expect("load v18");
+        assert!(settings.recent_diagrams.is_empty());
+
+        // Saving writes the current version and keeps the list.
+        let recent = vec![
+            PathBuf::from("/tmp/a.graphml"),
+            PathBuf::from("/tmp/b.graphml"),
+        ];
+        store
+            .save_settings(&AppSettings {
+                recent_diagrams: recent.clone(),
+                ..settings
+            })
+            .expect("save");
+        let saved: SettingsFile =
+            serde_json::from_str(&fs::read_to_string(store.settings_path()).expect("read"))
+                .expect("parse");
+        assert_eq!(saved.version, SETTINGS_VERSION);
+        assert_eq!(
+            store.load_settings().expect("reload").recent_diagrams,
+            recent
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn diagram_files_are_named_under_the_diagram_dir() {
+        let store = ConfigStore::with_root("/cfg");
+        assert_eq!(store.diagram_dir(), PathBuf::from("/cfg").join("diagrams"));
+        assert_eq!(
+            store.diagram_file_path("shop: orders/v2"),
+            PathBuf::from("/cfg")
+                .join("diagrams")
+                .join("shop_ orders_v2.graphml")
+        );
     }
 
     #[test]

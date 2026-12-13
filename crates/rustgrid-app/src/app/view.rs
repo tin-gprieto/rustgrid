@@ -41,6 +41,7 @@ impl AppView {
         let index = self.queries.len() - 1;
         self.active_query = Some(index);
         self.active_design = None;
+        self.active_diagram = None;
         self.active_grid = None;
         self.query_focus_pending = true;
         self.refresh_view_details(index, cx);
@@ -72,6 +73,7 @@ impl AppView {
         let index = self.queries.len() - 1;
         self.active_query = Some(index);
         self.active_design = None;
+        self.active_diagram = None;
         self.active_grid = None;
         self.query_focus_pending = true;
         cx.notify();
@@ -300,6 +302,7 @@ impl AppView {
         // `select_table` switches the active tab target (and clears the designer/query), so the
         // view's data page becomes the shown tab.
         self.select_table(connection_index, database, name, true, cx);
+        self.active_diagram = None;
     }
 
     /// Switch the bottom explain panel's sub-tab.

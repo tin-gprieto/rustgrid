@@ -148,6 +148,35 @@ gpui::actions!(
     ]
 );
 
+// Diagram canvas commands (`diagram_view.rs`), bound in `DIAGRAM_CONTEXT`.
+gpui::actions!(
+    diagram,
+    [
+        DiagramUndo,
+        DiagramRedo,
+        DiagramDelete,
+        DiagramSelectAll,
+        DiagramFit,
+        DiagramZoomIn,
+        DiagramZoomOut,
+        DiagramNudgeLeft,
+        DiagramNudgeRight,
+        DiagramNudgeUp,
+        DiagramNudgeDown,
+        DiagramNudgeLeftFine,
+        DiagramNudgeRightFine,
+        DiagramNudgeUpFine,
+        DiagramNudgeDownFine,
+        DiagramCancel,
+        DiagramSave
+    ]
+);
+
+/// Key context of a diagram tab's canvas.
+const DIAGRAM_CONTEXT: &str = "Diagram";
+/// Key context of a whole diagram tab (toolbar, canvas and panel): Save works from anywhere in it.
+const DIAGRAM_TAB_CONTEXT: &str = "DiagramTab";
+
 // Workspace-wide commands, handled on the main window's root (`WORKSPACE_CONTEXT`), so they work
 // from any pane.
 gpui::actions!(
@@ -1605,6 +1634,7 @@ enum TabKey {
     Grid(u64),
     Query(u64),
     Design(u64),
+    Diagram(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1612,6 +1642,7 @@ enum TabTarget {
     Grid(usize),
     Query(usize),
     Design(usize),
+    Diagram(usize),
 }
 
 struct TabMenu {
@@ -2289,6 +2320,11 @@ enum DeleteConfirm {
         database_index: usize,
         schema: String,
     },
+    /// Delete several selected items (tables and relationships) of a free diagram.
+    DiagramItems {
+        view: WeakEntity<diagram_view::DiagramView>,
+        count: usize,
+    },
 }
 
 /// Which designer grid a [`DeleteConfirm::DesignRows`] confirmation applies to.
@@ -2340,6 +2376,12 @@ enum DialogKind {
     NewKey,
     /// The Redis 设置 TTL modal.
     KeyTtl,
+    /// A diagram's Save name prompt.
+    DiagramName,
+    /// A diagram's Export options.
+    DiagramExport,
+    /// Relationships from a Database (and a database diagram's Add/Remove Tables).
+    DiagramWizard,
 }
 
 /// A transient notification queued by a path that has no `Window`, flushed through `Root` on the
@@ -2368,6 +2410,8 @@ enum PendingAction {
     CloseQuery { index: usize },
     /// Close the table designer at `index`.
     CloseDesign { index: usize },
+    /// Close the diagram tab with this id.
+    CloseDiagram { id: u64 },
     /// Close every query/design tab (the tab menu's Close All).
     CloseAllTabs,
     /// Close every tab except `keep` (the tab menu's Close Others).
@@ -2560,6 +2604,25 @@ pub struct AppView {
     next_design_id: u64,
     active_query: Option<usize>,
     next_query_id: u64,
+    /// Open diagram ("Design") tabs.
+    diagrams: Vec<diagram::DiagramTab>,
+    /// The diagram tab shown now, indexed into `diagrams`. Cleared wherever `active_design` is.
+    active_diagram: Option<usize>,
+    next_diagram_id: u64,
+    /// The last "Untitled Design N" number handed out.
+    untitled_diagrams: u32,
+    /// The Design menu's Recent files, newest first (`settings.json`).
+    recent_diagrams: Vec<std::path::PathBuf>,
+    /// The Save name prompt of a diagram without a file, and its field.
+    diagram_name_dialog: Option<diagram::DiagramNameDialog>,
+    diagram_name_input: Option<Entity<TextInput>>,
+    /// The diagram Export options dialog.
+    diagram_export_dialog: Option<diagram::DiagramExportDialog>,
+    /// The Relationships from a Database wizard (also Add/Remove Tables).
+    diagram_wizard: Option<diagram_wizard::DiagramWizard>,
+    /// The ribbon's Design menu is open, anchored under the Design button (its window bounds).
+    design_menu_open: bool,
+    design_menu_anchor: Rc<RefCell<Bounds<Pixels>>>,
     /// Saved queries, as individual `.sql` files under the config dir's `queries/` tree.
     query_files: Vec<QueryFileInfo>,
     /// The saved query highlighted in the Queries list, indexed into `query_files`. This is the
@@ -3269,6 +3332,10 @@ mod database;
 mod db_dialog;
 mod design;
 mod design_view;
+mod diagram;
+mod diagram_panel;
+mod diagram_view;
+mod diagram_wizard;
 mod dialogs;
 mod dump;
 mod export;
@@ -3652,6 +3719,17 @@ impl AppView {
             next_design_id: 0,
             active_query: None,
             next_query_id: 0,
+            diagrams: Vec::new(),
+            active_diagram: None,
+            next_diagram_id: 0,
+            untitled_diagrams: 0,
+            recent_diagrams: settings.recent_diagrams.clone(),
+            diagram_name_dialog: None,
+            diagram_name_input: None,
+            diagram_export_dialog: None,
+            diagram_wizard: None,
+            design_menu_open: false,
+            design_menu_anchor: Rc::new(RefCell::new(Bounds::default())),
             query_files,
             saved_query_selected: None,
             query_selection: ListSelection::default(),
@@ -4467,6 +4545,7 @@ impl AppView {
             max_statements_per_run: self.max_statements_per_run,
             stop_on_error: self.stop_on_error,
             update_source: self.update_source,
+            recent_diagrams: self.recent_diagrams.clone(),
         }) {
             // Preferences failing to persist is not worth a modal; note it in the log line only.
             let _ = error;
@@ -5062,6 +5141,11 @@ impl AppView {
         self.active_grid.hash(&mut hasher);
         self.active_design.hash(&mut hasher);
         self.active_query.hash(&mut hasher);
+        self.active_diagram.hash(&mut hasher);
+        // Diagram tab titles: name, file and the unsaved marker.
+        for tab in &self.diagrams {
+            tab.title(cx).hash(&mut hasher);
+        }
         self.grids.len().hash(&mut hasher);
         for grid in &self.grids {
             let grid = grid.read(cx);
@@ -5141,6 +5225,12 @@ impl AppView {
         }
         self.routine_find_input
             .update(cx, |input, cx| input.set_theme(theme, cx));
+        for tab in &self.diagrams {
+            tab.view.update(cx, |view, cx| view.set_theme(theme, cx));
+        }
+        if let Some(input) = self.diagram_name_input.as_ref() {
+            input.update(cx, |input, cx| input.set_theme(theme, cx));
+        }
         if let Some(input) = self.db_name_input.as_ref() {
             input.update(cx, |input, cx| input.set_theme(theme, cx));
         }
@@ -5306,6 +5396,7 @@ impl AppView {
         } else if self.active_grid.is_none()
             && self.active_query.is_none()
             && self.active_design.is_none()
+            && self.active_diagram.is_none()
             && let Some(pane) = self.object_pane.clone()
         {
             div()
@@ -5735,6 +5826,12 @@ impl Render for AppView {
                     }
                     Some(TabTarget::Grid(_)) => self.grid_focus_pending = true,
                     Some(TabTarget::Query(_)) => self.query_focus_pending = true,
+                    Some(TabTarget::Diagram(index)) => {
+                        if let Some(tab) = self.diagrams.get(index) {
+                            let focus = tab.view.read(cx).focus.clone();
+                            window.focus(&focus, cx);
+                        }
+                    }
                     Some(TabTarget::Design(_)) => {}
                 }
             }
@@ -5920,6 +6017,10 @@ impl Render for AppView {
 
         if self.connect_menu_open {
             root = root.child(self.render_connect_menu(cx));
+        }
+
+        if self.design_menu_open {
+            root = root.child(self.render_design_menu(cx));
         }
 
         if let (Some(menu), Some(view)) =

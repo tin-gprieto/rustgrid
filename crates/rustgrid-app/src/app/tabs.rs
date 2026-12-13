@@ -8,6 +8,11 @@ type ObjectTabRow = (usize, u64, String, bool, bool, Option<ConnectionColor>);
 
 /// A design tab row: `(index, id, title, is_view, environment colour)`.
 type DesignTabRow = (usize, u64, String, bool, Option<ConnectionColor>);
+/// A diagram tab row: `(index, id, title)`.
+type DiagramTabRow = (usize, u64, String);
+
+/// The diagram tab's (and the ribbon's Design item's) icon.
+pub(super) const DIAGRAM_ICON: &str = "icons/diagram.svg";
 
 /// A query/editor tab row: `(index, id, title, icon, icon colour, environment colour)`.
 type QueryTabRow = (
@@ -171,6 +176,22 @@ impl AppView {
                         d.flex().flex_col().flex_1().min_w(px(0.0)).min_h(px(0.0))
                     }))
                     .into_any_element()
+            } else if let Some(tab) = self
+                .active_diagram
+                .and_then(|index| self.diagrams.get(index))
+            {
+                // The view is cached: tell it when its source connection opens or closes.
+                let ready = self
+                    .diagram_source_connection(&tab.view.read(cx).diagram().origin)
+                    .is_some();
+                tab.view
+                    .update(cx, |view, cx| view.set_source_ready(ready, cx));
+                tab.view
+                    .clone()
+                    .cached(cached_style(|d| {
+                        d.flex().flex_col().flex_1().min_w(px(0.0)).min_h(px(0.0))
+                    }))
+                    .into_any_element()
             } else if let Some(index) = self.active_query {
                 self.render_query_view(index, window, cx).into_any_element()
             } else if let Some(grid) = self.active_grid.and_then(|index| self.grids.get(index)) {
@@ -223,6 +244,7 @@ impl AppView {
             || !self.grids.is_empty()
             || !self.designs.is_empty()
             || !self.queries.is_empty()
+            || !self.diagrams.is_empty()
             || self.main_tab == MainTab::Queries
             || self.main_tab == MainTab::Users;
         let mut content = div()
@@ -308,7 +330,10 @@ impl AppView {
             grid.update(cx, |grid, cx| grid.refresh(cx));
             return;
         }
-        if self.active_query.is_some() || self.active_design.is_some() {
+        if self.active_query.is_some()
+            || self.active_design.is_some()
+            || self.active_diagram.is_some()
+        {
             return;
         }
         match self.main_tab {
@@ -927,6 +952,153 @@ impl TabBar {
                     .child("✕"),
             )
     }
+
+    /// A file-backed tab (a diagram): `kind` prefixes its element ids and `icon` is
+    /// drawn before its title.
+    #[allow(clippy::too_many_arguments)]
+    fn file_tab(
+        &self,
+        theme: Theme,
+        target: TabTarget,
+        display_index: usize,
+        drag_width: f32,
+        kind: &'static str,
+        icon: &'static str,
+        id: u64,
+        title: String,
+        color: Option<ConnectionColor>,
+        active: bool,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement {
+        let icon_color = theme.icon_queries;
+        let tab_id = SharedString::from(format!("{kind}-tab-{id}"));
+        let close_id = SharedString::from(format!("{kind}-tab-close-{id}"));
+        let activate = self.app.clone();
+        let close = self.app.clone();
+        let menu = self.app.clone();
+        let middle = self.app.clone();
+        let drop = self.app.clone();
+        let drag_visual = TabVisual {
+            title: title.clone(),
+            icon,
+            icon_color,
+            color,
+        };
+        let active_bg = rgba(tab_background(theme, color, 0x85, theme.editor_bg));
+        let inactive_bg = rgba(tab_background(theme, color, 0x24, theme.button_bg));
+        let hover_bg = if active {
+            active_bg
+        } else {
+            rgba(tab_background(theme, color, 0x4d, theme.tree_hover_bg))
+        };
+
+        div()
+            .id(tab_id)
+            .tooltip(ui::text_tooltip(title.clone()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .h_full()
+            .px_2()
+            .min_w(px(TAB_MIN_WIDTH))
+            .max_w(px(TAB_MAX_WIDTH))
+            .overflow_hidden()
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .when(active, |style| {
+                style
+                    .bg(active_bg)
+                    .border_t_1()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(rgb(theme.border))
+            })
+            .when(!active, |style| {
+                style
+                    .bg(inactive_bg)
+                    .border_1()
+                    .border_color(rgb(theme.border))
+            })
+            .hover(move |style| style.bg(hover_bg))
+            .on_drag(
+                DraggedTab {
+                    source: target,
+                    source_index: display_index,
+                },
+                move |_dragged, _offset, _window, cx| {
+                    cx.new(|_| TabDragPreview {
+                        theme,
+                        visual: drag_visual.clone(),
+                        width: drag_width,
+                    })
+                },
+            )
+            .drag_over::<DraggedTab>(move |tab, dragged, _window, _cx| {
+                tab_drop_target_style(tab, theme, display_index, dragged)
+            })
+            .on_drop(move |dragged: &DraggedTab, _window, cx| {
+                // Deferred, and a plain closure rather than `cx.listener`: the drop reorders the
+                // tabs and notifies the tab bar, and neither may happen while this bar is
+                // borrowed by its own event listener.
+                let app = drop.clone();
+                let source = dragged.source;
+                cx.defer(move |cx| {
+                    let _ = app.update(cx, |app, cx| {
+                        app.drop_tab_on(source, display_index, cx);
+                    });
+                });
+            })
+            .on_click(cx.listener(move |_this, _event, _window, cx| {
+                let _ = activate.update(cx, |app, cx| {
+                    app.show_tab(Some(target), cx);
+                });
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |_this, event: &MouseDownEvent, _window, cx| {
+                    let _ = menu.update(cx, |app, cx| {
+                        app.context_menu = None;
+                        app.tab_menu = Some(TabMenu {
+                            target,
+                            position: event.position,
+                        });
+                        cx.notify();
+                    });
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |_this, _event, _window, cx| {
+                    let _ = middle.update(cx, |app, cx| app.close_tab(target, cx));
+                }),
+            )
+            .child(tree_icon(icon, icon_color))
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .when(active, |style| style.font_weight(FontWeight::SEMIBOLD))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .id(close_id)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_none()
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgb(theme.button_hover_bg)))
+                    .on_click(cx.listener(move |_this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        let _ = close.update(cx, |app, cx| app.close_tab(target, cx));
+                    }))
+                    .child("✕"),
+            )
+    }
 }
 
 impl Render for TabBar {
@@ -936,9 +1108,11 @@ impl Render for TabBar {
             active_grid,
             active_query,
             active_design,
+            active_diagram,
             grid_tabs,
             query_tabs,
             design_tabs,
+            diagram_tabs,
             object_color,
             active_target,
         ) = {
@@ -1102,6 +1276,12 @@ impl Render for TabBar {
                     (index, design.id, title, design.is_view, color)
                 })
                 .collect();
+            let diagram_tabs: Vec<DiagramTabRow> = app
+                .diagrams
+                .iter()
+                .enumerate()
+                .map(|(index, tab)| (index, tab.id, tab.title(cx)))
+                .collect();
             // The pinned Object tab keeps the colour of the connection whose object list it shows,
             // so the environment stays visible on every main tab (表/视图/函数/用户/查询/备份).
             let object_color = app
@@ -1114,9 +1294,11 @@ impl Render for TabBar {
                 app.active_grid,
                 app.active_query,
                 app.active_design,
+                app.active_diagram,
                 grid_tabs,
                 query_tabs,
                 design_tabs,
+                diagram_tabs,
                 object_color,
                 app.current_tab(cx),
             )
@@ -1181,6 +1363,31 @@ impl Render for TabBar {
                     is_view,
                     color,
                     active_design == Some(index),
+                    cx,
+                )
+                .into_any_element(),
+            ));
+        }
+        for (index, id, title) in diagram_tabs {
+            let target = TabTarget::Diagram(index);
+            let display_index = order.iter().position(|tab| *tab == target).unwrap_or(0);
+            let drag_width = self
+                .tab_bounds(display_index)
+                .map(|bounds| f32::from(bounds.size.width))
+                .unwrap_or(TAB_MAX_WIDTH);
+            tabs.push((
+                target,
+                self.file_tab(
+                    theme,
+                    target,
+                    display_index,
+                    drag_width,
+                    "diagram",
+                    DIAGRAM_ICON,
+                    id,
+                    title,
+                    None,
+                    active_diagram == Some(index),
                     cx,
                 )
                 .into_any_element(),
@@ -1313,7 +1520,10 @@ impl Render for TabBar {
             .bg(rgb(theme.toolbar_bg));
         bar = bar.child(self.object_tab(
             theme,
-            active_grid.is_none() && active_query.is_none() && active_design.is_none(),
+            active_grid.is_none()
+                && active_query.is_none()
+                && active_design.is_none()
+                && active_diagram.is_none(),
             object_color,
             cx,
         ));
@@ -1407,6 +1617,9 @@ impl AppView {
                 .designs
                 .get(index)
                 .map(|design| TabKey::Design(design.read(cx).id)),
+            TabTarget::Diagram(index) => {
+                self.diagrams.get(index).map(|tab| TabKey::Diagram(tab.id))
+            }
         };
         let grid_ids: Vec<u64> = closing
             .iter()
@@ -1435,6 +1648,16 @@ impl AppView {
             if let Some(index) = self.queries.iter().position(|query| query.id == id) {
                 self.close_query_now(index, cx);
             }
+        }
+        let diagram_ids: Vec<u64> = closing
+            .iter()
+            .filter_map(|tab| match tab {
+                TabTarget::Diagram(index) => self.diagrams.get(*index).map(|tab| tab.id),
+                _ => None,
+            })
+            .collect();
+        for id in diagram_ids {
+            self.close_diagram(id, cx);
         }
         for id in design_ids {
             if let Some(index) = self
@@ -1474,6 +1697,11 @@ impl AppView {
                     .iter()
                     .position(|design| design.read(cx).id == id)
                     .map(TabTarget::Design),
+                TabKey::Diagram(id) => self
+                    .diagrams
+                    .iter()
+                    .position(|tab| tab.id == id)
+                    .map(TabTarget::Diagram),
             });
             self.show_tab(keep, cx);
         }

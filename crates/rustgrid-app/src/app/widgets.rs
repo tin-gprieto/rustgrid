@@ -518,6 +518,16 @@ impl AppView {
                             this.open_new_query_for_database(ci, di, cx);
                         }),
                     ));
+                if !key_value && !documents {
+                    items = items.child(self.context_item(
+                        "db-relationships",
+                        t!("diagram.relationships").to_string(),
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.context_menu = None;
+                            this.open_diagram_wizard_for(ci, di, None, cx);
+                        }),
+                    ));
+                }
                 if key_value {
                     items = items
                         .child(self.context_item(
@@ -611,6 +621,7 @@ impl AppView {
                 let di = *database_index;
                 let schema = schema.clone();
                 let new_query_schema = schema.clone();
+                let diagram_schema = schema.clone();
                 let open_schema_name = schema.clone();
                 let close_schema_name = schema.clone();
                 // Show only the action that applies: an already-open schema can be closed, a closed
@@ -679,6 +690,14 @@ impl AppView {
                         false,
                         window,
                         cx,
+                    ))
+                    .child(self.context_item(
+                        "schema-relationships",
+                        t!("diagram.relationships").to_string(),
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.context_menu = None;
+                            this.open_diagram_wizard_for(ci, di, Some(diagram_schema.clone()), cx);
+                        }),
                     ))
                     .child(PopupMenuItem::separator())
                     .child(self.context_item(

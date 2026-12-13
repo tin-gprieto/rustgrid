@@ -6,7 +6,8 @@
 //! the file, added to the tree and opened. A file that already has a connection is not added twice:
 //! its connection is selected and opened again. While a file is dragged over the window, a scrim
 //! shows where it will land; the overlay is one element with a short opacity animation, so the
-//! indicator costs nothing per mouse move.
+//! indicator costs nothing per mouse move. A `.graphml` opens in a diagram tab
+//! (`diagram.rs::open_diagram_path`).
 
 use std::path::{Path, PathBuf};
 
@@ -25,8 +26,17 @@ const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
 /// What a dropped file should be opened as. This is the extension point for new drag-and-drop
 /// formats: add a variant, classify it below, and handle it in [`AppView::open_dropped_file`].
+#[derive(Debug, PartialEq, Eq)]
 enum DroppedFile {
     SqliteDatabase(PathBuf),
+    Diagram(PathBuf),
+}
+
+/// Whether `path` is named like a GraphML diagram.
+fn has_diagram_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("graphml"))
 }
 
 /// Whether `path` carries one of SQLite's conventional extensions. The header is authoritative for
@@ -46,6 +56,9 @@ fn has_sqlite_extension(path: &Path) -> bool {
 /// Decide what a dropped file is. Unrecognised formats return `None`; the drop handler then shows
 /// the generic "unsupported file type" message.
 fn classify_dropped_file(path: &Path) -> Option<DroppedFile> {
+    if has_diagram_extension(path) && path.is_file() {
+        return Some(DroppedFile::Diagram(path.to_path_buf()));
+    }
     if is_sqlite_file(path) || has_sqlite_extension(path) {
         return Some(DroppedFile::SqliteDatabase(path.to_path_buf()));
     }
@@ -149,6 +162,7 @@ impl AppView {
     fn open_dropped_file(&mut self, file: DroppedFile, cx: &mut Context<'_, Self>) {
         match file {
             DroppedFile::SqliteDatabase(path) => self.open_sqlite_file(path, cx),
+            DroppedFile::Diagram(path) => self.open_diagram_path(path, cx),
         }
     }
 
@@ -465,6 +479,28 @@ mod tests {
         let file = dir.join("sample.data");
         std::fs::write(&file, SQLITE_HEADER).unwrap();
         assert!(is_sqlite_file(&file));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_dropped_graphml_opens_as_a_diagram() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustgrid-diagram-drop-{}",
+            crate::form::now_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["x.graphml", "Shop.GRAPHML"] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"<graphml/>").unwrap();
+            assert_eq!(
+                classify_dropped_file(&file),
+                Some(DroppedFile::Diagram(file))
+            );
+        }
+        // A folder named like a diagram is not one.
+        let folder = dir.join("folder.graphml");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(classify_dropped_file(&folder).is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 

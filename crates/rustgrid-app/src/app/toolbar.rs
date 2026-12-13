@@ -259,6 +259,38 @@ impl AppView {
             bar = bar.child(self.render_main_tab(tab, icon, label, cx));
         }
 
+        // Design is a menu, not a main tab. The wrapper records the button's window bounds, so
+        // the menu is anchored under it and a press on it is not read as a click-away.
+        let anchor = self.design_menu_anchor.clone();
+        bar = bar.child(
+            div()
+                .flex_none()
+                .on_children_prepainted(move |bounds, _window, _cx| {
+                    if let Some(bounds) = bounds.first() {
+                        *anchor.borrow_mut() = *bounds;
+                    }
+                })
+                .child(self.main_button(
+                    "main-design",
+                    super::tabs::DIAGRAM_ICON,
+                    t!("main.design").to_string(),
+                    MainButtonState {
+                        active: self.design_menu_open,
+                        enabled: true,
+                        caret: true,
+                    },
+                    cx.listener(|this, _event, _window, cx| {
+                        this.design_menu_open = !this.design_menu_open;
+                        if this.design_menu_open {
+                            this.prune_recent_diagrams();
+                        }
+                        this.connect_menu_open = false;
+                        this.theme_menu_open = false;
+                        cx.notify();
+                    }),
+                )),
+        );
+
         bar
     }
 
@@ -622,6 +654,7 @@ impl AppView {
             self.active_grid = None;
             self.active_query = None;
             self.active_design = None;
+            self.active_diagram = None;
             self.saved_query_selected = None;
             self.query_selection.clear();
             self.clear_object_list_state(cx);
@@ -634,6 +667,7 @@ impl AppView {
             self.active_grid = None;
             self.active_query = None;
             self.active_design = None;
+            self.active_diagram = None;
             self.saved_query_selected = None;
             self.query_selection.clear();
             self.clear_object_list_state(cx);
@@ -644,6 +678,7 @@ impl AppView {
             self.active_grid = None;
             self.active_query = None;
             self.active_design = None;
+            self.active_diagram = None;
             self.saved_query_selected = None;
             self.query_selection.clear();
             self.clear_object_list_state(cx);
@@ -692,6 +727,7 @@ impl AppView {
         self.active_grid = None;
         self.active_query = None;
         self.active_design = None;
+        self.active_diagram = None;
         self.saved_query_selected = None;
         self.query_selection.clear();
         self.select_tree_category(category, cx);

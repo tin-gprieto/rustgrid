@@ -11,7 +11,7 @@ use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 use rustgrid_config::{
-    SessionActive, SessionDatabase, SessionQuery, SessionTable, WorkspaceSession,
+    SessionActive, SessionDatabase, SessionDiagram, SessionQuery, SessionTable, WorkspaceSession,
 };
 
 use super::*;
@@ -88,6 +88,27 @@ impl AppView {
                 })
             })
             .or_else(|| self.pending_session_current.clone());
+        // An unsaved (or never saved, non-empty) diagram keeps its GraphML; a clean one reloads.
+        let diagrams = self
+            .diagrams
+            .iter()
+            .map(|tab| {
+                // `session.json` cannot store a non-UTF-8 path: keep such a tab as unsaved text.
+                let path = tab.path.clone().filter(|path| path.to_str().is_some());
+                let keep_text = (path.is_none() && tab.path.is_some()) || tab.is_unsaved(cx);
+                SessionDiagram {
+                    path,
+                    unsaved_graphml: keep_text.then(|| tab.view.read(cx).graphml()),
+                }
+            })
+            .collect();
+        // A diagram is shown only when no query or designer is (`current_tab`).
+        let active_diagram = (self.active_query.is_none() && self.active_design.is_none())
+            .then_some(self.active_diagram)
+            .flatten();
+        if active_diagram.is_some() {
+            active = None;
+        }
         WorkspaceSession {
             connections,
             queries,
@@ -95,9 +116,47 @@ impl AppView {
             active,
             databases,
             current_database,
+            diagrams,
+            active_diagram,
         }
     }
 
+    /// Reopen the session's diagrams: from their unsaved GraphML, else from their file. A file
+    /// that can no longer be read is skipped (and so drops out of the next session).
+    fn restore_session_diagrams(
+        &mut self,
+        diagrams: &[SessionDiagram],
+        cx: &mut Context<'_, Self>,
+    ) -> Vec<Option<usize>> {
+        let mut restored = Vec::new();
+        for saved in diagrams {
+            let unsaved = saved.unsaved_graphml.is_some();
+            let text = match (&saved.unsaved_graphml, &saved.path) {
+                (Some(text), _) => Some(text.clone()),
+                (None, Some(path)) => std::fs::metadata(path)
+                    .ok()
+                    .filter(|meta| rustgrid_diagram::graphml::check_file_size(meta.len()).is_ok())
+                    .and_then(|_| std::fs::read_to_string(path).ok()),
+                (None, None) => None,
+            };
+            let Some(result) = text.and_then(|text| rustgrid_diagram::graphml::read(&text).ok())
+            else {
+                restored.push(None);
+                continue;
+            };
+            let view = self.push_diagram_tab(saved.path.clone(), result.diagram, cx);
+            view.update(cx, |view, cx| {
+                if result.needs_layout {
+                    view.initial_layout(cx);
+                }
+                if unsaved {
+                    view.mark_restored_unsaved();
+                }
+            });
+            restored.push(Some(self.diagrams.len() - 1));
+        }
+        restored
+    }
     /// The databases open in the tree right now.
     fn open_session_databases(&self) -> Vec<SessionDatabase> {
         let mut open = Vec::new();
@@ -143,7 +202,11 @@ impl AppView {
             )
                 .hash(&mut hasher);
         }
-        (self.active_query, self.active_grid).hash(&mut hasher);
+        for tab in &self.diagrams {
+            let view = tab.view.read(cx);
+            (&tab.path, view.revision(), view.is_dirty()).hash(&mut hasher);
+        }
+        (self.active_query, self.active_grid, self.active_diagram).hash(&mut hasher);
         self.pending_session_tables.len().hash(&mut hasher);
         self.open_session_databases().hash(&mut hasher);
         self.object_pane
@@ -231,6 +294,13 @@ impl AppView {
             && index < self.queries.len()
         {
             self.activate_query(index, cx);
+        }
+        let diagrams = self.restore_session_diagrams(&session.diagrams, cx);
+        if let Some(index) = session
+            .active_diagram
+            .and_then(|position| diagrams.get(position).copied().flatten())
+        {
+            self.activate_diagram(index, cx);
         }
         // Reconnect what was open, but only where no password prompt would interrupt the start.
         let reconnect: Vec<usize> = session
