@@ -1116,6 +1116,7 @@ mod tests {
                 data_type: "int".into(),
                 primary_key: true,
                 not_null: true,
+                hidden: false,
             }],
             pos: Point { x, y: 0.0 },
         }

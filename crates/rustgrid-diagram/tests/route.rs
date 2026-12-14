@@ -20,6 +20,7 @@ fn table(id: u64, x: f32, y: f32, columns: usize) -> DiagramTable {
                 data_type: "int".into(),
                 primary_key: i == 0,
                 not_null: true,
+                hidden: false,
             })
             .collect(),
         pos: Point { x, y },

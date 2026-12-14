@@ -61,9 +61,12 @@ fn size_of(sizes: &HashMap<u64, Size>, id: u64) -> Size {
     sizes.get(&id).copied().unwrap_or_default()
 }
 
-/// The y of a column's row centre; the header's centre when the column is unknown.
+/// The y of a column's row centre; the header's centre when the column is unknown or hidden.
 fn row_y(table: &DiagramTable, column: Option<&String>, options: &RouteOptions) -> f32 {
-    match column.and_then(|name| table.columns.iter().position(|c| &c.name == name)) {
+    let row = column
+        .and_then(|name| table.columns.iter().position(|c| &c.name == name))
+        .and_then(|index| table.row_of(index));
+    match row {
         Some(index) => {
             table.pos.y + options.header_height + options.row_height * (index as f32 + 0.5)
         }

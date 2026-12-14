@@ -291,7 +291,7 @@ fn write_table(
                 true,
                 &name,
             )?;
-            for (index, column) in table.columns.iter().enumerate() {
+            for (index, (_, column)) in table.shown_columns().enumerate() {
                 let row_y = y + header + style.row_height * (index as f32 + 0.5);
                 if column.primary_key {
                     text(

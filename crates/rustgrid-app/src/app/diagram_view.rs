@@ -170,15 +170,14 @@ fn text_width(text: &str) -> f32 {
 pub(super) fn table_size(table: &DiagramTable) -> DSize {
     let title = text_width(&table_title(table)) * 1.1;
     let columns = table
-        .columns
-        .iter()
-        .map(|column| {
+        .shown_columns()
+        .map(|(_, column)| {
             KEY_WIDTH + text_width(&column.name) + COLUMN_GAP + text_width(&column.data_type)
         })
         .fold(0.0, f32::max);
     DSize {
         width: (title.max(columns) + 2.0 * TEXT_PADDING).clamp(MIN_BOX_WIDTH, MAX_BOX_WIDTH),
-        height: HEADER_HEIGHT + ROW_HEIGHT * table.columns.len() as f32 + BOX_PADDING_BOTTOM,
+        height: HEADER_HEIGHT + ROW_HEIGHT * table.shown_count() as f32 + BOX_PADDING_BOTTOM,
     }
 }
 
@@ -413,12 +412,12 @@ pub(super) fn hit_test(
         for &index in &tables {
             let table = &diagram.tables[index];
             let right = table.pos.x + size_of(table).width;
-            for row in 0..table.columns.len() {
+            for (row, (column, _)) in table.shown_columns().enumerate() {
                 let (dx, dy) = (world.x - right, world.y - row_centre(table, row));
                 if (dx * dx + dy * dy).sqrt() <= handle_radius {
                     return Hit::Handle {
                         table: table.id,
-                        column: row,
+                        column,
                     };
                 }
             }
@@ -436,10 +435,10 @@ pub(super) fn hit_test(
         let below_header = world.y - table.pos.y - HEADER_HEIGHT;
         if below_header >= 0.0 {
             let row = (below_header / ROW_HEIGHT) as usize;
-            if row < table.columns.len() {
+            if let Some(column) = table.column_at_row(row) {
                 return Hit::Row {
                     table: table.id,
-                    column: row,
+                    column,
                 };
             }
         }
@@ -1030,7 +1029,10 @@ impl DiagramView {
         edit: DiagramEdit,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        if !self.diagram.is_editable() || self.drag.is_some() {
+        // A database diagram mirrors its schema: only a column's visibility is edited.
+        let allowed =
+            self.diagram.is_editable() || matches!(edit, DiagramEdit::ToggleColumnHidden { .. });
+        if !allowed || self.drag.is_some() {
             return false;
         }
         let (changed, created) =
@@ -1133,6 +1135,7 @@ impl DiagramView {
                 data_type: "integer".into(),
                 primary_key: true,
                 not_null: true,
+                hidden: false,
             }],
             pos: DPoint::default(),
         };
@@ -1330,7 +1333,9 @@ impl DiagramView {
             let size = self.sizes.get(&table).copied().unwrap_or_default();
             let start = DPoint {
                 x: source.pos.x + size.width,
-                y: source.pos.y + HEADER_HEIGHT + ROW_HEIGHT * (column as f32 + 0.5),
+                y: source.pos.y
+                    + HEADER_HEIGHT
+                    + ROW_HEIGHT * (source.row_of(column).unwrap_or(0) as f32 + 0.5),
             };
             self.drag = Some(DragOp::Connect {
                 source: (table, column),
@@ -2477,8 +2482,8 @@ fn paint_table(
         );
         let row_height = px(ROW_HEIGHT * zoom);
         let right = top_left.x + box_bounds.size.width;
-        for (index, column) in table.columns.iter().enumerate() {
-            let top = top_left.y + px((HEADER_HEIGHT + ROW_HEIGHT * index as f32) * zoom);
+        for (row_index, (index, column)) in table.shown_columns().enumerate() {
+            let top = top_left.y + px((HEADER_HEIGHT + ROW_HEIGHT * row_index as f32) * zoom);
             let hovered = matches!(
                 input.hover,
                 Some(Hit::Row { table: id, column: row } | Hit::Handle { table: id, column: row })
@@ -2567,7 +2572,8 @@ fn paint_table(
             input.hover
         && id == table.id
     {
-        let centre_y = top_left.y + px((HEADER_HEIGHT + ROW_HEIGHT * (column as f32 + 0.5)) * zoom);
+        let row = table.row_of(column).unwrap_or(0);
+        let centre_y = top_left.y + px((HEADER_HEIGHT + ROW_HEIGHT * (row as f32 + 0.5)) * zoom);
         let right = top_left.x + box_bounds.size.width;
         let handle = Bounds {
             origin: point(right - px(HANDLE_RADIUS), centre_y - px(HANDLE_RADIUS)),
@@ -2740,6 +2746,7 @@ mod tests {
             data_type: "integer".into(),
             primary_key: false,
             not_null: false,
+            hidden: false,
         };
         let mut diagram = Diagram::new("d", Origin::Free);
         diagram.tables.push(DiagramTable {
@@ -2763,6 +2770,62 @@ mod tests {
             vec![DPoint { x: width, y: 300.0 }, DPoint { x: 400.0, y: 300.0 }],
         )];
         (diagram, sizes, edges)
+    }
+
+    #[test]
+    fn a_hidden_column_has_no_row_and_the_rows_below_move_up() {
+        let (mut diagram, _, _) = fixture();
+        diagram.tables[0].columns[0].hidden = true;
+        let table = &diagram.tables[0];
+        assert_eq!(table.row_of(0), None);
+        assert_eq!(table.row_of(1), Some(0));
+        assert_eq!(table.column_at_row(0), Some(1));
+        assert_eq!(table.column_at_row(1), None);
+        assert!(table_size(table).height < table_size(&fixture().0.tables[0]).height);
+        let sizes = table_sizes(&diagram);
+        let index = GridIndex::build(&diagram, &sizes, &Vec::new());
+        // The first row now shows `b_id`.
+        let hit = hit_test(
+            &diagram,
+            &sizes,
+            &Vec::new(),
+            &index,
+            DPoint {
+                x: 5.0,
+                y: HEADER_HEIGHT + ROW_HEIGHT * 0.5,
+            },
+            1.0,
+            false,
+        );
+        assert_eq!(
+            hit,
+            Hit::Row {
+                table: 1,
+                column: 1
+            }
+        );
+    }
+
+    #[test]
+    fn a_database_diagram_only_takes_column_visibility_edits() {
+        let (mut diagram, _, _) = fixture();
+        diagram.origin = Origin::Database {
+            profile_id: "p".into(),
+            database: "d".into(),
+            schema: None,
+        };
+        let before = diagram.clone();
+        // Not editable: the panel's other edits are refused by the view; the model edit itself
+        // is what the view lets through for a database diagram.
+        super::super::diagram_panel::apply_edit(
+            &mut diagram,
+            super::super::diagram_panel::DiagramEdit::ToggleColumnHidden {
+                table: 1,
+                column: 1,
+            },
+        );
+        assert!(diagram.tables[0].columns[1].hidden);
+        assert_ne!(diagram, before);
     }
 
     #[test]

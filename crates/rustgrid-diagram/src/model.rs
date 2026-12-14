@@ -41,6 +41,9 @@ pub struct DiagramColumn {
     pub data_type: String,
     pub primary_key: bool,
     pub not_null: bool,
+    /// Left out of the table box (and of the exports). The column stays in the model, so a
+    /// relationship that uses it keeps working and the column can be shown again.
+    pub hidden: bool,
 }
 
 /// One table box of a diagram.
@@ -52,6 +55,33 @@ pub struct DiagramTable {
     pub columns: Vec<DiagramColumn>,
     /// The box's top-left corner.
     pub pos: Point,
+}
+
+impl DiagramTable {
+    /// The columns drawn in the box, with their index in `columns`.
+    pub fn shown_columns(&self) -> impl Iterator<Item = (usize, &DiagramColumn)> {
+        self.columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| !column.hidden)
+    }
+
+    /// How many rows the box has.
+    pub fn shown_count(&self) -> usize {
+        self.shown_columns().count()
+    }
+
+    /// The box row of the column at `index`; `None` when it is hidden or does not exist.
+    pub fn row_of(&self, index: usize) -> Option<usize> {
+        let column = self.columns.get(index).filter(|column| !column.hidden)?;
+        let _ = column;
+        Some(self.columns[..index].iter().filter(|c| !c.hidden).count())
+    }
+
+    /// The index in `columns` of the column drawn at box row `row`.
+    pub fn column_at_row(&self, row: usize) -> Option<usize> {
+        self.shown_columns().nth(row).map(|(index, _)| index)
+    }
 }
 
 /// The size a new note gets, and a note read without a size.

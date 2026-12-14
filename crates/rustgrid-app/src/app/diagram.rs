@@ -1537,6 +1537,7 @@ mod tests {
             data_type: "integer".into(),
             primary_key,
             not_null: primary_key,
+            hidden: false,
         };
         let mut diagram = Diagram::new("shop", Origin::Free);
         for (id, name, x) in [

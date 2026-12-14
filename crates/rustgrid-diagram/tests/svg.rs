@@ -15,6 +15,7 @@ fn column(name: &str, data_type: &str, primary_key: bool) -> DiagramColumn {
         data_type: data_type.into(),
         primary_key,
         not_null: primary_key,
+        hidden: false,
     }
 }
 

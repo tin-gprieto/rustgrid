@@ -17,6 +17,7 @@ fn table(id: u64, name: &str, columns: usize) -> DiagramTable {
                 data_type: "int".into(),
                 primary_key: i == 0,
                 not_null: true,
+                hidden: false,
             })
             .collect(),
         ..DiagramTable::default()

@@ -92,7 +92,10 @@ part in relationships: they have no row handles and are not a drop target.
 
 ### Database diagrams
 
-The panel is not shown and the tables cannot be edited. **Add/Remove Tables** (enabled while the
+The tables cannot be edited. Selecting a table opens the side panel with its columns, each with
+a check box that shows or hides the column in the table box (one undo step each; the choice is
+saved in the file, and a relationship on a hidden column attaches to the table's header). With
+nothing or something else selected there is no panel. **Add/Remove Tables** (enabled while the
 source connection is open) reopens the wizard on the diagram's tables; **Delete** takes the
 selected tables (and notes) off the diagram.
 

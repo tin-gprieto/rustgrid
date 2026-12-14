@@ -41,6 +41,7 @@ pub fn add_schemas(diagram: &mut Diagram, tables: Vec<SchemaEntry>) -> Vec<u64> 
                     data_type: column.data_type.clone(),
                     primary_key: column.primary_key,
                     not_null: !column.nullable,
+                    hidden: false,
                 })
                 .collect(),
             pos: Point::default(),

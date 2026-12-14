@@ -93,6 +93,11 @@ pub(super) enum DiagramEdit {
         note: u64,
         text: String,
     },
+    /// Show or hide a column in its table's box. The only column edit a database diagram takes.
+    ToggleColumnHidden {
+        table: u64,
+        column: usize,
+    },
 }
 
 /// Rename `old` to `new` in every relationship endpoint on `table`.
@@ -172,6 +177,13 @@ pub(super) fn apply_edit(diagram: &mut Diagram, edit: DiagramEdit) -> Option<u64
                 entry.not_null |= entry.primary_key;
             }
         }
+        DiagramEdit::ToggleColumnHidden { table, column } => {
+            if let Some(entry) =
+                table_mut(tables, table).and_then(|table| table.columns.get_mut(column))
+            {
+                entry.hidden = !entry.hidden;
+            }
+        }
         DiagramEdit::ToggleNotNull { table, column } => {
             if let Some(entry) =
                 table_mut(tables, table).and_then(|table| table.columns.get_mut(column))
@@ -191,6 +203,7 @@ pub(super) fn apply_edit(diagram: &mut Diagram, edit: DiagramEdit) -> Option<u64
                     data_type: "varchar(255)".into(),
                     primary_key: false,
                     not_null: false,
+                    hidden: false,
                 });
             }
         }
@@ -440,13 +453,20 @@ fn default_source_column(table: &DiagramTable) -> String {
 
 impl DiagramView {
     /// The panel's key for the current selection: one table, relationship or note of a free
-    /// diagram.
+    /// diagram, or one table of a database diagram.
     fn panel_key(&self) -> Option<PanelKey> {
         let diagram = self.diagram();
-        if !diagram.is_editable() || self.selection().len() != 1 {
+        if self.selection().len() != 1 {
             return None;
         }
         let id = *self.selection().first()?;
+        // A database diagram's panel is only the selected table's column list.
+        if !diagram.is_editable() {
+            return diagram.table(id).map(|table| PanelKey::Table {
+                id,
+                columns: table.columns.len(),
+            });
+        }
         if let Some(table) = diagram.table(id) {
             return Some(PanelKey::Table {
                 id,
@@ -610,6 +630,10 @@ impl DiagramView {
                 let Some(table) = self.diagram().table(id).cloned() else {
                     return;
                 };
+                // A database diagram shows plain text and check boxes: no fields to build.
+                if !self.diagram().is_editable() {
+                    return;
+                }
                 self.panel.name =
                     Some(self.panel_text_input(PanelField::TableName(id), table.name.clone(), cx));
                 let type_options: Vec<ComboOption> = COMMON_TYPES
@@ -904,12 +928,15 @@ impl DiagramView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
-        if !self.diagram().is_editable() {
-            return None;
-        }
         self.sync_panel(window, cx);
         let theme = self.theme();
+        if !self.diagram().is_editable() && self.panel.key.is_none() {
+            return None;
+        }
         let body = match self.panel.key {
+            Some(PanelKey::Table { id, .. }) if !self.diagram().is_editable() => {
+                self.render_database_table_panel(id, cx)
+            }
             Some(PanelKey::Table { id, .. }) => self.render_table_panel(id, cx),
             Some(PanelKey::Relation { id }) => self.render_relation_panel(id, cx),
             Some(PanelKey::Note { .. }) => self.render_note_panel(),
@@ -943,6 +970,67 @@ impl DiagramView {
             .text_size(px(11.0))
             .text_color(rgb(self.theme().text_muted))
             .child(t!(key).to_string())
+    }
+
+    /// A database diagram's table: its name and every column with a check box that shows or
+    /// hides the column in the box. Names and types mirror the database and are not editable.
+    fn render_database_table_panel(&self, table: u64, cx: &mut Context<'_, Self>) -> AnyElement {
+        let theme = self.theme();
+        let Some(model) = self.diagram().table(table) else {
+            return div().into_any_element();
+        };
+        let shown = model.shown_count();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(self.panel_label("diagram.panel_table"))
+            .child(
+                div()
+                    .h(px(24.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(table_title(model)),
+            )
+            .child(
+                self.panel_label("diagram.panel_columns")
+                    .child(format!("  {shown}/{}", model.columns.len())),
+            );
+        for (index, column) in model.columns.iter().enumerate() {
+            let edit = DiagramEdit::ToggleColumnHidden {
+                table,
+                column: index,
+            };
+            body = body.child(
+                div()
+                    .id(("diagram-column-visible", index))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .h(px(24.0))
+                    .cursor_pointer()
+                    .child(ui::checkbox_box(!column.hidden, theme))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .when(column.hidden, |name| name.text_color(rgb(theme.text_muted)))
+                            .child(column.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(110.0))
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme.text_muted))
+                            .child(column.data_type.clone()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.apply_edit(edit.clone(), cx))),
+            );
+        }
+        body.into_any_element()
     }
 
     fn render_table_panel(&self, table: u64, cx: &mut Context<'_, Self>) -> AnyElement {
@@ -1220,6 +1308,7 @@ mod tests {
             data_type: "integer".into(),
             primary_key,
             not_null: primary_key,
+            hidden: false,
         }
     }
 

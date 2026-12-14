@@ -328,7 +328,10 @@ fn write_entity(w: &mut XmlWriter, table: &DiagramTable, size: Size) -> io::Resu
                     ("xml:space", "preserve"),
                 ])
                 .write_text_content(BytesText::new(&table.name))?;
-            let lines: Vec<String> = table.columns.iter().map(column_label).collect();
+            let lines: Vec<String> = table
+                .shown_columns()
+                .map(|(_, column)| column_label(column))
+                .collect();
             w.create_element("y:NodeLabel")
                 .with_attributes([
                     ("alignment", "left"),
@@ -472,15 +475,14 @@ fn column_label(column: &DiagramColumn) -> String {
 
 fn estimated_size(table: &DiagramTable) -> Size {
     let longest = table
-        .columns
-        .iter()
-        .map(|column| column_label(column).chars().count())
+        .shown_columns()
+        .map(|(_, column)| column_label(column).chars().count())
         .chain(std::iter::once(table.name.chars().count()))
         .max()
         .unwrap_or(0);
     Size {
         width: (longest as f32 * CHAR_WIDTH + BOX_PADDING).max(BOX_MIN_WIDTH),
-        height: HEADER_HEIGHT + ROW_HEIGHT * table.columns.len().max(1) as f32,
+        height: HEADER_HEIGHT + ROW_HEIGHT * table.shown_count().max(1) as f32,
     }
 }
 
@@ -557,6 +559,9 @@ fn encode_columns(columns: &[DiagramColumn]) -> String {
             if column.not_null {
                 flags.push("nn");
             }
+            if column.hidden {
+                flags.push("hidden");
+            }
             format!(
                 "{}\t{}\t{}",
                 escape(&column.name),
@@ -581,6 +586,7 @@ fn decode_columns(text: &str) -> Vec<DiagramColumn> {
                 data_type,
                 primary_key: flags.contains(&"pk"),
                 not_null: flags.contains(&"nn"),
+                hidden: flags.contains(&"hidden"),
             }
         })
         .collect()
@@ -633,6 +639,7 @@ fn parse_label_column(line: &str) -> Option<DiagramColumn> {
             data_type: data_type.to_string(),
             primary_key,
             not_null: false,
+            hidden: false,
         });
     }
 
@@ -659,6 +666,7 @@ fn parse_label_column(line: &str) -> Option<DiagramColumn> {
         data_type: kept.join(" "),
         primary_key,
         not_null: not_null || primary_key,
+        hidden: false,
     })
 }
 
@@ -1141,6 +1149,7 @@ mod tests {
             data_type: data_type.into(),
             primary_key,
             not_null,
+            hidden: false,
         }
     }
 

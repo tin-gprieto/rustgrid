@@ -12,6 +12,7 @@ fn column(name: &str, data_type: &str, primary_key: bool, not_null: bool) -> Dia
         data_type: data_type.into(),
         primary_key,
         not_null,
+        hidden: false,
     }
 }
 
@@ -92,6 +93,22 @@ fn free_diagram_round_trips_without_loss() {
     assert_eq!(read.diagram, diagram);
     assert!(read.warnings.is_empty());
     assert!(!read.needs_layout);
+}
+
+#[test]
+fn a_hidden_column_survives_the_round_trip() {
+    let mut diagram = sample(Origin::Free);
+    diagram.tables[0].columns[1].hidden = true;
+    let text = rustgrid_diagram::graphml::write(&diagram, None);
+    let back = rustgrid_diagram::graphml::read(&text)
+        .expect("reads")
+        .diagram;
+    assert!(back.tables[0].columns[1].hidden);
+    assert!(!back.tables[0].columns[0].hidden);
+    assert_eq!(
+        back.tables[0].shown_count(),
+        diagram.tables[0].columns.len() - 1
+    );
 }
 
 #[test]
