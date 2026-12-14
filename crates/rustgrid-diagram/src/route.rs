@@ -313,7 +313,9 @@ fn spread_vertical_ports(
     jobs: &mut [(&Relation, Port, Port)],
 ) {
     // (table, bottom side) -> (job, end, x of the other end)
-    let mut groups: HashMap<(u64, bool), Vec<(usize, usize, f32)>> = HashMap::new();
+    // (table, bottom side) -> the (job, end, other end's x) of every port on that side.
+    type SideGroups = HashMap<(u64, bool), Vec<(usize, usize, f32)>>;
+    let mut groups: SideGroups = HashMap::new();
     for (index, (_, from, to)) in jobs.iter().enumerate() {
         for (end, port, other) in [(0, from, to), (1, to, from)] {
             if port.dir.1 != 0.0 {

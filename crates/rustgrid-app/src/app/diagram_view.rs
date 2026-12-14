@@ -1050,6 +1050,22 @@ impl DiagramView {
         self.theme
     }
 
+    /// Show the main window's right-hand pane, which hosts this view's panel, when it was
+    /// collapsed.
+    fn open_side_pane(&self, cx: &mut Context<'_, Self>) {
+        let app = self.app.clone();
+        // Deferred: the app is not borrowed while this event handler runs, but a repaint of the
+        // pane right now would read this view mid-update.
+        cx.defer(move |cx| {
+            let _ = app.update(cx, |app, cx| {
+                if !app.diagram_panel_open {
+                    app.diagram_panel_open = true;
+                    cx.notify();
+                }
+            });
+        });
+    }
+
     /// Select only `id` (a table, relationship or note), as a click on it does.
     pub(super) fn select_only(&mut self, id: u64, cx: &mut Context<'_, Self>) {
         self.flush_panel_drafts(cx);
@@ -1317,15 +1333,18 @@ impl DiagramView {
         );
         if event.click_count == 2 {
             match hit {
-                // Double-click on a table: edit its name in the panel.
+                // Double-click on a table: open the side pane (columns and relationships) if it is
+                // collapsed, and edit the name there.
                 Hit::Handle { table, .. } | Hit::Row { table, .. } | Hit::Header { table } => {
                     self.selection = BTreeSet::from([table]);
                     self.panel.focus_name = editable;
+                    self.open_side_pane(cx);
                 }
                 // Double-click on a note: edit its text in the panel.
                 Hit::Note { note } => {
                     self.selection = BTreeSet::from([note]);
                     self.panel.focus_name = editable;
+                    self.open_side_pane(cx);
                 }
                 Hit::Empty if editable => self.new_table(Some(world), cx),
                 _ => {}
