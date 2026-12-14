@@ -776,6 +776,621 @@ impl QueryTab {
     }
 }
 
+/// One cell of an open notebook: the model cell plus UI/run state that is never saved.
+#[allow(dead_code)] // wired to the UI and execution in later notebook stages
+pub struct NotebookCellState {
+    pub cell: rustgrid_notebook::Cell,
+    /// Markdown cells: editing the source instead of showing it rendered.
+    pub editing: bool,
+    /// The grid id in `AppView::grids` for each of the last run's result sets (`None` for a
+    /// statement that produced no result set).
+    pub result_grids: Vec<Option<u64>>,
+    /// The last run's error, if it failed.
+    pub error: Option<String>,
+    /// How long the last run took.
+    pub elapsed: Option<std::time::Duration>,
+    /// Parameters cells: the rows of the name / value table. A row whose name is not a valid
+    /// parameter name (still being typed, or blank) stays here but is left out of the source.
+    pub param_rows: Vec<rustgrid_notebook::Param>,
+}
+
+#[allow(dead_code)] // wired to the UI and execution in later notebook stages
+impl NotebookCellState {
+    pub fn new(cell: rustgrid_notebook::Cell) -> Self {
+        let mut param_rows = cell.parameters();
+        // A new parameters cell starts with one row to type into.
+        if cell.kind == rustgrid_notebook::CellKind::Parameters && param_rows.is_empty() {
+            param_rows.push(blank_param());
+        }
+        Self {
+            cell,
+            editing: false,
+            result_grids: Vec::new(),
+            error: None,
+            elapsed: None,
+            param_rows,
+        }
+    }
+
+    /// Rewrite a parameters cell's source from its rows; returns whether it changed.
+    fn sync_param_source(&mut self) -> bool {
+        let valid: Vec<_> = self
+            .param_rows
+            .iter()
+            .filter(|param| rustgrid_notebook::is_param_name(&param.name))
+            .cloned()
+            .collect();
+        let source = rustgrid_notebook::format_parameters(&valid);
+        if source == self.cell.source {
+            return false;
+        }
+        self.cell.source = source;
+        true
+    }
+}
+
+fn blank_param() -> rustgrid_notebook::Param {
+    rustgrid_notebook::Param {
+        name: String::new(),
+        value: rustgrid_notebook::ParamValue::Text(String::new()),
+    }
+}
+
+/// An open SQL notebook tab. The cells live in `cells`; everything else the file carries (unknown
+/// metadata, format version, unknown top-level keys) stays in `base` so saving loses nothing.
+#[allow(dead_code)] // wired to the UI and execution in later notebook stages
+pub struct NotebookTab {
+    pub id: u64,
+    /// The `.ipynb` file this tab is bound to; `None` until it is first saved.
+    pub path: Option<std::path::PathBuf>,
+    pub connection_index: Option<usize>,
+    pub database: Option<String>,
+    pub schema: Option<String>,
+    pub cells: Vec<NotebookCellState>,
+    /// The selected cell.
+    pub selected: usize,
+    /// The index of the cell being run, if any.
+    pub running: Option<usize>,
+    /// Bumped on every run and on stop; a late result whose generation no longer matches is
+    /// discarded (same pattern as [`QueryTab::run_generation`]).
+    pub run_generation: u64,
+    /// The last `execution_count` handed out; the next run uses this plus one.
+    pub execution_counter: u32,
+    /// Unsaved edits exist.
+    pub dirty: bool,
+    /// Set by Stop: the running cell skips its remaining statements.
+    pub run_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Run All: the ids of the SQL cells still to run after the running one, in order.
+    run_queue: std::collections::VecDeque<String>,
+    /// A Run All is in progress (its queue may already be empty while its last cell runs).
+    running_all: bool,
+    /// The connection id the file was loaded with. The id may name a profile this machine does
+    /// not have (`connection_index` is then `None`), and it must survive a save so the binding is
+    /// not stripped from the file; an explicit [`NotebookTab::set_binding`] clears it.
+    loaded_connection_id: Option<String>,
+    /// The loaded notebook with its cells and binding removed: carries the metadata, format
+    /// version and top-level keys that [`NotebookTab::to_notebook`] writes back unchanged.
+    base: rustgrid_notebook::Notebook,
+    /// The file's `%load_ext sql` cells: kept out of the cell list (they are plumbing for
+    /// JupySQL, not content) and written back first, unchanged, on save.
+    loader_cells: Vec<rustgrid_notebook::Cell>,
+}
+
+#[allow(dead_code)] // wired to the UI and execution in later notebook stages
+impl NotebookTab {
+    pub fn from_notebook(
+        id: u64,
+        mut notebook: rustgrid_notebook::Notebook,
+        path: Option<std::path::PathBuf>,
+        connection_index: Option<usize>,
+    ) -> Self {
+        let (loader_cells, cells): (Vec<_>, Vec<_>) = std::mem::take(&mut notebook.cells)
+            .into_iter()
+            .partition(rustgrid_notebook::Cell::is_sql_extension_loader);
+        let binding = notebook.binding.take();
+        let execution_counter = cells
+            .iter()
+            .filter_map(|cell| cell.execution_count)
+            .max()
+            .unwrap_or(0);
+        Self {
+            id,
+            path,
+            connection_index,
+            database: binding.as_ref().and_then(|b| b.database.clone()),
+            schema: binding.as_ref().and_then(|b| b.schema.clone()),
+            loaded_connection_id: binding.map(|b| b.connection_id),
+            cells: cells.into_iter().map(NotebookCellState::new).collect(),
+            selected: 0,
+            running: None,
+            run_generation: 0,
+            execution_counter,
+            dirty: false,
+            run_cancel: None,
+            run_queue: std::collections::VecDeque::new(),
+            running_all: false,
+            base: notebook,
+            loader_cells,
+        }
+    }
+
+    /// The notebook to write to disk. The caller resolves `connection_id` from the bound
+    /// connection profile. `None` means "could not resolve": the connection id the file was
+    /// loaded with is kept, so an unknown profile never strips the binding. A deliberate unbind
+    /// goes through [`NotebookTab::set_binding`], which forgets the loaded id.
+    pub fn to_notebook(&self, connection_id: Option<&str>) -> rustgrid_notebook::Notebook {
+        let mut notebook = self.base.clone();
+        notebook.cells = self
+            .loader_cells
+            .iter()
+            .cloned()
+            .chain(self.cells.iter().map(|state| state.cell.clone()))
+            .collect();
+        let connection_id = connection_id
+            .map(str::to_owned)
+            .or_else(|| self.loaded_connection_id.clone());
+        notebook.binding = connection_id.map(|id| rustgrid_notebook::NotebookBinding {
+            connection_id: id,
+            database: self.database.clone(),
+            schema: self.schema.clone(),
+        });
+        notebook
+    }
+
+    /// Mirror an editor's text into the cell `cell_id`; only a real change marks the tab dirty.
+    pub fn set_cell_source_by_id(&mut self, cell_id: &str, source: &str) {
+        if let Some(state) = self.cells.iter_mut().find(|state| state.cell.id == cell_id)
+            && state.cell.source != source
+        {
+            state.cell.source = source.to_string();
+            self.dirty = true;
+        }
+    }
+
+    /// Edit row `row` of the parameters cell `cell_id`: its name and/or its value (typed text, see
+    /// [`rustgrid_notebook::ParamValue::from_input`]). Only a change to the saved source marks
+    /// the tab dirty.
+    pub fn set_param(
+        &mut self,
+        cell_id: &str,
+        row: usize,
+        name: Option<&str>,
+        value: Option<&str>,
+    ) {
+        let Some(state) = self.cells.iter_mut().find(|state| state.cell.id == cell_id) else {
+            return;
+        };
+        let Some(param) = state.param_rows.get_mut(row) else {
+            return;
+        };
+        if let Some(name) = name {
+            param.name = name.trim().to_string();
+        }
+        if let Some(value) = value {
+            param.value = rustgrid_notebook::ParamValue::from_input(value);
+        }
+        if state.sync_param_source() {
+            self.dirty = true;
+        }
+    }
+
+    /// Add an empty row under row `after` of the parameters cell at `index` (at the end when
+    /// `after` is past it).
+    pub fn add_param_row(&mut self, index: usize, after: usize) {
+        if let Some(state) = self.cells.get_mut(index)
+            && state.cell.kind == rustgrid_notebook::CellKind::Parameters
+        {
+            let at = (after + 1).min(state.param_rows.len());
+            state.param_rows.insert(at, blank_param());
+        }
+    }
+
+    /// Remove row `row` of the parameters cell at `index`. The last row is emptied rather than
+    /// removed, so the table always has a row to type into.
+    pub fn remove_param_row(&mut self, index: usize, row: usize) {
+        let Some(state) = self.cells.get_mut(index) else {
+            return;
+        };
+        if row >= state.param_rows.len() {
+            return;
+        }
+        if state.param_rows.len() == 1 {
+            state.param_rows[0] = blank_param();
+        } else {
+            state.param_rows.remove(row);
+        }
+        if state.sync_param_source() {
+            self.dirty = true;
+        }
+    }
+
+    /// The parameters an SQL cell at `index` sees: those of every parameters cell above it, in
+    /// order, so a later definition of a name wins in [`rustgrid_notebook::substitute`].
+    pub fn params_before(&self, index: usize) -> Vec<rustgrid_notebook::Param> {
+        self.cells
+            .iter()
+            .take(index)
+            .flat_map(|state| state.cell.parameters())
+            .collect()
+    }
+
+    /// Run All from `from`: queue every SQL cell at or after it and return the first one to run.
+    pub fn queue_run_all(&mut self, from: usize) -> Option<String> {
+        self.run_queue = self
+            .cells
+            .iter()
+            .skip(from)
+            .filter(|state| state.cell.kind == rustgrid_notebook::CellKind::Sql)
+            .map(|state| state.cell.id.clone())
+            .collect();
+        self.running_all = true;
+        self.run_queue.pop_front()
+    }
+
+    /// After the cell `finished` ended: the next cell to run, or `None` when the queue is done. A
+    /// failed cell ends Run All (as in Jupyter): the rest of the queue is dropped and the failed
+    /// cell is selected (and unfolded), so the error is what the user looks at.
+    pub fn next_queued(&mut self, finished: &str, succeeded: bool) -> Option<String> {
+        if !succeeded {
+            if self.running_all
+                && let Some(index) = self
+                    .cells
+                    .iter()
+                    .position(|state| state.cell.id == finished)
+            {
+                self.select_cell(index);
+            }
+            self.run_queue.clear();
+        }
+        let next = self.run_queue.pop_front();
+        if next.is_none() {
+            self.running_all = false;
+        }
+        next
+    }
+
+    pub fn set_cell_source(&mut self, index: usize, source: String) {
+        if let Some(state) = self.cells.get_mut(index) {
+            state.cell.source = source;
+            self.dirty = true;
+        }
+    }
+
+    /// Insert at `index` (clamped to the end) and select the new cell.
+    pub fn insert_cell(&mut self, index: usize, cell: rustgrid_notebook::Cell) {
+        let index = index.min(self.cells.len());
+        let markdown = cell.kind == rustgrid_notebook::CellKind::Markdown;
+        let mut state = NotebookCellState::new(cell);
+        // A new Markdown cell opens in its editor: there is nothing to render yet.
+        state.editing = markdown;
+        self.cells.insert(index, state);
+        if let Some(running) = self.running.as_mut()
+            && *running >= index
+        {
+            *running += 1;
+        }
+        self.selected = index;
+        self.dirty = true;
+        // A cell added inside a folded section must not be typed into while invisible.
+        self.reveal_cell(index);
+    }
+
+    /// Remove the cell at `index`. Returns the ids of the removed cell's result grids, which the
+    /// caller must drop from `AppView::grids`. The running cell cannot be removed.
+    #[must_use]
+    pub fn remove_cell(&mut self, index: usize) -> Vec<u64> {
+        if index >= self.cells.len() || self.running == Some(index) {
+            return Vec::new();
+        }
+        let removed = self.cells.remove(index);
+        if let Some(running) = self.running.as_mut()
+            && *running > index
+        {
+            *running -= 1;
+        }
+        if index < self.selected {
+            self.selected -= 1;
+        }
+        self.selected = self.selected.min(self.cells.len().saturating_sub(1));
+        self.dirty = true;
+        removed.result_grids.into_iter().flatten().collect()
+    }
+
+    /// Set the result grids of the cell `cell_id` and return the ids of the grids it showed
+    /// before, which the caller must drop from `AppView::grids`. An unknown cell returns `grids`'
+    /// own ids, so nothing the caller created is left without an owner.
+    #[must_use]
+    pub fn replace_result_grids(&mut self, cell_id: &str, grids: Vec<Option<u64>>) -> Vec<u64> {
+        match self.cells.iter_mut().find(|state| state.cell.id == cell_id) {
+            Some(state) => std::mem::replace(&mut state.result_grids, grids)
+                .into_iter()
+                .flatten()
+                .collect(),
+            None => grids.into_iter().flatten().collect(),
+        }
+    }
+
+    /// Take every result grid id the notebook's cells own, leaving the cells without grids (their
+    /// saved `outputs` stay). The caller drops the returned grids from `AppView::grids`.
+    #[must_use]
+    pub fn take_result_grids(&mut self) -> Vec<u64> {
+        self.cells
+            .iter_mut()
+            .flat_map(|state| {
+                std::mem::take(&mut state.result_grids)
+                    .into_iter()
+                    .flatten()
+            })
+            .collect()
+    }
+
+    /// Keep `connection_index` naming the same profile after the connection at `removed` was
+    /// deleted from the connection list. A notebook bound to the deleted connection is left
+    /// unbound (its cells and the binding the file was loaded with are kept). Returns whether it
+    /// was bound to it.
+    pub fn connection_removed(&mut self, removed: usize) -> bool {
+        match self.connection_index {
+            Some(index) if index == removed => {
+                self.connection_index = None;
+                true
+            }
+            Some(index) if index > removed => {
+                self.connection_index = Some(index - 1);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Move a cell to position `to` and keep it selected.
+    pub fn move_cell(&mut self, from: usize, to: usize) {
+        if from >= self.cells.len() || to >= self.cells.len() || from == to {
+            return;
+        }
+        let state = self.cells.remove(from);
+        self.cells.insert(to, state);
+        // The running cell keeps pointing at the same cell.
+        if let Some(running) = self.running.as_mut() {
+            if *running == from {
+                *running = to;
+            } else if from < *running && *running <= to {
+                *running -= 1;
+            } else if to <= *running && *running < from {
+                *running += 1;
+            }
+        }
+        self.selected = to;
+        self.dirty = true;
+        self.reveal_cell(to);
+    }
+
+    /// Turn the cell at `index` into an SQL or Markdown cell. Its outputs and execution count go
+    /// (they belonged to the other kind); the ids of its result grids are returned for the caller
+    /// to drop. A Raw cell, the running cell and a no-op change are left alone.
+    #[must_use]
+    pub fn set_cell_kind(&mut self, index: usize, kind: rustgrid_notebook::CellKind) -> Vec<u64> {
+        use rustgrid_notebook::CellKind;
+        if matches!(kind, CellKind::Raw | CellKind::Parameters) || self.running == Some(index) {
+            return Vec::new();
+        }
+        let Some(state) = self.cells.get_mut(index) else {
+            return Vec::new();
+        };
+        if state.cell.kind == kind
+            || matches!(state.cell.kind, CellKind::Raw | CellKind::Parameters)
+        {
+            return Vec::new();
+        }
+        state.cell.kind = kind;
+        state.cell.magic_args.clear();
+        state.cell.outputs.clear();
+        state.cell.execution_count = None;
+        state.error = None;
+        state.elapsed = None;
+        state.editing = kind == CellKind::Markdown;
+        // A folded heading turned into SQL no longer heads a section; do not let it come back
+        // folded if it is turned into Markdown again.
+        state.cell.set_collapsed(false);
+        self.dirty = true;
+        std::mem::take(&mut state.result_grids)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    /// Show the Markdown cell at `index` as its editor (`true`) or rendered (`false`).
+    pub fn set_markdown_editing(&mut self, index: usize, editing: bool) {
+        if let Some(state) = self.cells.get_mut(index)
+            && state.cell.kind == rustgrid_notebook::CellKind::Markdown
+        {
+            state.editing = editing;
+        }
+    }
+
+    /// Select the cell at `index`. Leaving a Markdown cell that is being edited renders it again
+    /// (an empty one stays in its editor). Returns whether anything changed.
+    pub fn select_cell(&mut self, index: usize) -> bool {
+        if index >= self.cells.len() || index == self.selected {
+            return false;
+        }
+        if let Some(previous) = self.cells.get_mut(self.selected)
+            && previous.editing
+            && !previous.cell.source.trim().is_empty()
+        {
+            previous.editing = false;
+        }
+        self.selected = index;
+        self.reveal_cell(index);
+        true
+    }
+
+    /// Which cells a folded section hides (one flag per cell).
+    pub fn hidden_cells(&self) -> Vec<bool> {
+        rustgrid_notebook::hidden_cells(self.cells.iter().map(|state| &state.cell))
+    }
+
+    /// The index just past the section headed by the cell at `index`.
+    pub fn section_end(&self, index: usize) -> usize {
+        rustgrid_notebook::section_end(self.cells.iter().map(|state| &state.cell), index)
+    }
+
+    /// Fold or unfold the section headed by the Markdown heading at `index`. A selection the fold
+    /// hides moves onto the heading. Returns whether anything changed (a non-heading cannot fold).
+    pub fn toggle_section(&mut self, index: usize) -> bool {
+        let end = self.section_end(index);
+        let Some(state) = self.cells.get_mut(index) else {
+            return false;
+        };
+        if state.cell.heading_level().is_none() {
+            return false;
+        }
+        let collapse = !state.cell.is_collapsed();
+        state.cell.set_collapsed(collapse);
+        if collapse && (index + 1..end).contains(&self.selected) {
+            self.selected = index;
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Where a cell added "below" the cell at `index` goes: after a folded section's last cell
+    /// (as Colab does), so adding never unfolds it; otherwise right under the cell.
+    pub fn insert_point_after(&self, index: usize) -> usize {
+        match self.cells.get(index) {
+            Some(state) if state.cell.is_collapsed() => self.section_end(index),
+            Some(_) => index + 1,
+            None => self.cells.len(),
+        }
+    }
+
+    /// The first cell after `index` that no folded section hides.
+    pub fn next_visible(&self, index: usize) -> Option<usize> {
+        let hidden = self.hidden_cells();
+        (index + 1..self.cells.len()).find(|&next| !hidden[next])
+    }
+
+    /// Unfold every section that hides the cell at `index`, so it can be seen and edited.
+    pub fn reveal_cell(&mut self, index: usize) {
+        for heading in 0..index.min(self.cells.len()) {
+            if self.cells[heading].cell.is_collapsed() && self.section_end(heading) > index {
+                self.cells[heading].cell.set_collapsed(false);
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Mark the cell `cell_id` as running and return the run's generation and cancel flag. The
+    /// caller hands both back to [`NotebookTab::finish_run`] / checks the flag between statements.
+    pub fn begin_run(
+        &mut self,
+        cell_id: &str,
+    ) -> Option<(u64, Arc<std::sync::atomic::AtomicBool>)> {
+        let index = self
+            .cells
+            .iter()
+            .position(|state| state.cell.id == cell_id)?;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.running = Some(index);
+        self.run_generation = self.run_generation.wrapping_add(1);
+        self.run_cancel = Some(cancel.clone());
+        let state = &mut self.cells[index];
+        state.error = None;
+        state.elapsed = None;
+        Some((self.run_generation, cancel))
+    }
+
+    /// Install a finished run on the cell `cell_id` (found by id, so a cell moved while it ran
+    /// still gets its own results). `results` are the result sets of the statements that ran,
+    /// `error` the failure that stopped the run, if any. Returns `false` — and changes nothing —
+    /// when the run is stale (Stop/Restart bumped the generation) or the cell was removed.
+    pub fn finish_run(
+        &mut self,
+        cell_id: &str,
+        generation: u64,
+        elapsed: std::time::Duration,
+        results: &[rustgrid_core::QueryResult],
+        error: Option<String>,
+        max_rows: usize,
+    ) -> bool {
+        if generation != self.run_generation {
+            return false;
+        }
+        self.running = None;
+        self.run_cancel = None;
+        let Some(state) = self.cells.iter_mut().find(|state| state.cell.id == cell_id) else {
+            return false;
+        };
+        self.execution_counter = self.execution_counter.saturating_add(1);
+        let mut outputs = rustgrid_notebook::results_to_outputs(results, max_rows);
+        if let Some(message) = &error {
+            outputs.push(rustgrid_notebook::CellOutput::Error {
+                message: message.clone(),
+            });
+        }
+        state.cell.outputs = outputs;
+        state.cell.execution_count = Some(self.execution_counter);
+        state.error = error;
+        state.elapsed = Some(elapsed);
+        self.dirty = true;
+        true
+    }
+
+    /// Fail the cell `cell_id` without running it (e.g. the connection is not open).
+    pub fn fail_cell(&mut self, cell_id: &str, message: String) {
+        if let Some(state) = self.cells.iter_mut().find(|state| state.cell.id == cell_id) {
+            state.cell.outputs = vec![rustgrid_notebook::CellOutput::Error {
+                message: message.clone(),
+            }];
+            state.error = Some(message);
+            state.elapsed = None;
+            self.dirty = true;
+        }
+    }
+
+    /// Stop the running cell: its remaining statements are skipped and its late result is
+    /// discarded. Returns whether a run was in progress.
+    pub fn stop_run(&mut self) -> bool {
+        let was_running = self.running.is_some();
+        if let Some(cancel) = self.run_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.run_queue.clear();
+        self.running_all = false;
+        self.run_generation = self.run_generation.wrapping_add(1);
+        self.running = None;
+        was_running
+    }
+
+    /// The connection id the notebook was loaded or last saved with, kept while its connection is
+    /// missing so a later save (or the session) does not lose it.
+    pub fn saved_connection_id(&self) -> Option<&str> {
+        self.loaded_connection_id.as_deref()
+    }
+
+    /// The notebook was written to `path` bound to `connection_id`: it is clean and that file is
+    /// now where Save writes.
+    pub fn mark_saved(&mut self, path: std::path::PathBuf, connection_id: Option<String>) {
+        self.path = Some(path);
+        if connection_id.is_some() {
+            self.loaded_connection_id = connection_id;
+        }
+        self.dirty = false;
+    }
+
+    pub fn set_binding(
+        &mut self,
+        connection_index: Option<usize>,
+        database: Option<String>,
+        schema: Option<String>,
+    ) {
+        self.connection_index = connection_index;
+        self.loaded_connection_id = None;
+        self.database = database;
+        self.schema = schema;
+        self.dirty = true;
+    }
+}
+
 /// A result set from a query run, with the editability and target table resolved from the
 /// statement it came from. Built on the async side (where the catalog lookup happens) and handed to
 /// `AppView::apply_query_results` to create one grid per entry.
@@ -1651,6 +2266,556 @@ impl GridState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod notebook_tab {
+        use super::super::*;
+        use rustgrid_notebook::NotebookBinding;
+
+        const FIXTURE: &str =
+            include_str!("../../rustgrid-notebook/tests/fixtures/jupysql_basic.ipynb");
+
+        fn loaded() -> rustgrid_notebook::Notebook {
+            rustgrid_notebook::read_ipynb(FIXTURE).expect("fixture reads")
+        }
+
+        // A notebook as read back from a file bound to "c1": the writer owns the
+        // `metadata.rustgrid` key, so normalise through it.
+        fn bound_to_c1() -> rustgrid_notebook::Notebook {
+            let mut notebook = loaded();
+            notebook.binding = Some(NotebookBinding {
+                connection_id: "c1".into(),
+                database: Some("db".into()),
+                schema: Some("s".into()),
+            });
+            rustgrid_notebook::read_ipynb(&rustgrid_notebook::write_ipynb(&notebook)).unwrap()
+        }
+
+        #[test]
+        fn round_trip_is_lossless() {
+            let original = bound_to_c1();
+            assert_eq!(original.binding.as_ref().unwrap().connection_id, "c1");
+            let tab = NotebookTab::from_notebook(1, original.clone(), None, Some(0));
+            assert_eq!(tab.database.as_deref(), Some("db"));
+            assert_eq!(tab.schema.as_deref(), Some("s"));
+            assert!(!tab.dirty);
+            assert_eq!(tab.to_notebook(Some("c1")), original);
+            let written = rustgrid_notebook::write_ipynb(&tab.to_notebook(Some("c1")));
+            assert_eq!(rustgrid_notebook::read_ipynb(&written).unwrap(), original);
+        }
+
+        #[test]
+        fn unbound_notebook_has_no_binding() {
+            let mut notebook = loaded();
+            notebook.binding = None;
+            let tab = NotebookTab::from_notebook(1, notebook, None, None);
+            assert!(tab.to_notebook(None).binding.is_none());
+        }
+
+        #[test]
+        fn unresolved_connection_keeps_loaded_binding() {
+            let original = bound_to_c1();
+            let tab = NotebookTab::from_notebook(1, original.clone(), None, None);
+            assert_eq!(tab.to_notebook(None), original);
+            let written = rustgrid_notebook::write_ipynb(&tab.to_notebook(None));
+            let reread = rustgrid_notebook::read_ipynb(&written).unwrap();
+            let binding = reread.binding.expect("binding survives");
+            assert_eq!(binding.connection_id, "c1");
+            assert_eq!(binding.database.as_deref(), Some("db"));
+            assert_eq!(binding.schema.as_deref(), Some("s"));
+        }
+
+        #[test]
+        fn explicit_unbind_drops_binding() {
+            let mut tab = NotebookTab::from_notebook(1, bound_to_c1(), None, None);
+            tab.set_binding(None, None, None);
+            assert!(tab.to_notebook(None).binding.is_none());
+        }
+
+        #[test]
+        fn execution_counter_starts_at_max_count() {
+            let notebook = loaded();
+            let max = notebook
+                .cells
+                .iter()
+                .filter_map(|c| c.execution_count)
+                .max()
+                .unwrap_or(0);
+            let tab = NotebookTab::from_notebook(1, notebook, None, None);
+            assert_eq!(tab.execution_counter, max);
+            assert!(max > 0);
+        }
+
+        #[test]
+        fn helpers_mark_dirty() {
+            let fresh = || NotebookTab::from_notebook(1, loaded(), None, None);
+            let mut tab = fresh();
+            tab.set_cell_source(0, "select 2".into());
+            assert!(tab.dirty);
+            assert_eq!(tab.cells[0].cell.source, "select 2");
+
+            let mut tab = fresh();
+            let n = tab.cells.len();
+            tab.insert_cell(1, rustgrid_notebook::Cell::new_sql("x"));
+            assert!(tab.dirty);
+            assert_eq!(tab.cells.len(), n + 1);
+            assert_eq!(tab.selected, 1);
+
+            let mut tab = fresh();
+            let _ = tab.remove_cell(0);
+            assert!(tab.dirty);
+            assert_eq!(tab.cells.len(), n - 1);
+
+            let mut tab = fresh();
+            tab.selected = 3;
+            let _ = tab.remove_cell(0);
+            assert_eq!(tab.selected, 2);
+
+            let mut tab = fresh();
+            let first = tab.cells[0].cell.id.clone();
+            tab.move_cell(0, 1);
+            assert!(tab.dirty);
+            assert_eq!(tab.cells[1].cell.id, first);
+
+            let mut tab = fresh();
+            tab.set_binding(Some(3), Some("d".into()), None);
+            assert!(tab.dirty);
+            assert_eq!(tab.connection_index, Some(3));
+            assert_eq!(tab.database.as_deref(), Some("d"));
+        }
+
+        #[test]
+        fn the_jupysql_loader_cell_is_hidden_and_written_back_once() {
+            let text = rustgrid_notebook::write_ipynb(&rustgrid_notebook::Notebook {
+                cells: vec![rustgrid_notebook::Cell::new_sql("select 1")],
+                ..Default::default()
+            });
+            let notebook = rustgrid_notebook::read_ipynb(&text).unwrap();
+            assert_eq!(notebook.cells.len(), 2, "the writer added %load_ext sql");
+            let loader_id = notebook.cells[0].id.clone();
+
+            let tab = NotebookTab::from_notebook(1, notebook, None, None);
+            assert_eq!(tab.cells.len(), 1);
+            assert_eq!(tab.cells[0].cell.source, "select 1");
+
+            let again = rustgrid_notebook::read_ipynb(&rustgrid_notebook::write_ipynb(
+                &tab.to_notebook(None),
+            ))
+            .unwrap();
+            assert_eq!(again.cells.len(), 2, "no second loader cell");
+            assert_eq!(again.cells[0].id, loader_id, "the original loader is kept");
+        }
+
+        #[test]
+        fn parameter_rows_edit_the_source_and_reach_the_cells_below() {
+            let notebook = rustgrid_notebook::Notebook {
+                cells: vec![
+                    rustgrid_notebook::Cell::new_sql("select 0"),
+                    rustgrid_notebook::Cell::new_parameters(),
+                    rustgrid_notebook::Cell::new_sql("select '{{c}}'"),
+                ],
+                ..Default::default()
+            };
+            let mut tab = NotebookTab::from_notebook(1, notebook, None, None);
+            let id = tab.cells[1].cell.id.clone();
+            assert_eq!(tab.cells[1].param_rows.len(), 1, "a blank row to type into");
+
+            // A name still being typed is kept in the table but not in the source.
+            tab.set_param(&id, 0, Some("1"), Some("AR"));
+            assert_eq!(tab.cells[1].cell.source, "");
+            assert!(!tab.dirty);
+            tab.set_param(&id, 0, Some("c"), None);
+            assert_eq!(tab.cells[1].cell.source, "c = \"AR\"");
+            assert!(tab.dirty);
+
+            tab.add_param_row(1, 0);
+            tab.set_param(&id, 1, Some("n"), Some("7"));
+            assert_eq!(tab.cells[1].cell.source, "c = \"AR\"\nn = 7");
+
+            assert!(tab.params_before(1).is_empty());
+            let params = tab.params_before(2);
+            assert_eq!(
+                rustgrid_notebook::substitute("{{c}}-{{n}}", &params).unwrap(),
+                "AR-7"
+            );
+
+            tab.remove_param_row(1, 0);
+            assert_eq!(tab.cells[1].cell.source, "n = 7");
+            tab.remove_param_row(1, 0);
+            assert_eq!(tab.cells[1].param_rows.len(), 1);
+            assert_eq!(tab.cells[1].cell.source, "");
+
+            // A parameters cell cannot be retyped.
+            assert!(
+                tab.set_cell_kind(1, rustgrid_notebook::CellKind::Sql)
+                    .is_empty()
+            );
+            assert_eq!(
+                tab.cells[1].cell.kind,
+                rustgrid_notebook::CellKind::Parameters
+            );
+        }
+
+        fn sql_tab() -> NotebookTab {
+            let notebook = rustgrid_notebook::Notebook {
+                cells: vec![
+                    rustgrid_notebook::Cell::new_sql("select 1"),
+                    rustgrid_notebook::Cell::new_sql("select 2"),
+                ],
+                ..Default::default()
+            };
+            NotebookTab::from_notebook(1, notebook, None, None)
+        }
+
+        fn result_set() -> rustgrid_core::QueryResult {
+            rustgrid_core::QueryResult {
+                statement: "select 1".into(),
+                columns: vec![rustgrid_core::ColumnInfo {
+                    name: "a".into(),
+                    data_type: String::new(),
+                    nullable: true,
+                    primary_key: false,
+                    auto_increment: false,
+                    generated: false,
+                    comment: String::new(),
+                }],
+                rows: vec![vec![rustgrid_core::CellValue::Text("1".into())]],
+                rows_affected: 0,
+                has_result_set: true,
+                last_insert_id: None,
+            }
+        }
+
+        #[test]
+        fn finished_run_fills_the_cell() {
+            let mut tab = sql_tab();
+            let id = tab.cells[1].cell.id.clone();
+            let (generation, _) = tab.begin_run(&id).unwrap();
+            assert_eq!(tab.running, Some(1));
+            let elapsed = std::time::Duration::from_millis(5);
+            assert!(tab.finish_run(&id, generation, elapsed, &[result_set()], None, 100));
+            assert_eq!(tab.running, None);
+            assert!(tab.dirty);
+            let state = &tab.cells[1];
+            assert_eq!(state.cell.execution_count, Some(1));
+            assert_eq!(state.elapsed, Some(elapsed));
+            assert!(state.error.is_none());
+            assert!(matches!(
+                state.cell.outputs.as_slice(),
+                [rustgrid_notebook::CellOutput::Table { .. }]
+            ));
+
+            // The counter keeps counting across cells.
+            let other = tab.cells[0].cell.id.clone();
+            let (generation, _) = tab.begin_run(&other).unwrap();
+            assert!(tab.finish_run(&other, generation, elapsed, &[], None, 100));
+            assert_eq!(tab.cells[0].cell.execution_count, Some(2));
+        }
+
+        #[test]
+        fn failed_run_keeps_earlier_results_and_appends_the_error() {
+            let mut tab = sql_tab();
+            let id = tab.cells[0].cell.id.clone();
+            let (generation, _) = tab.begin_run(&id).unwrap();
+            let ok = tab.finish_run(
+                &id,
+                generation,
+                std::time::Duration::ZERO,
+                &[result_set()],
+                Some("boom".into()),
+                100,
+            );
+            assert!(ok);
+            let state = &tab.cells[0];
+            assert_eq!(state.error.as_deref(), Some("boom"));
+            assert!(matches!(
+                state.cell.outputs.as_slice(),
+                [
+                    rustgrid_notebook::CellOutput::Table { .. },
+                    rustgrid_notebook::CellOutput::Error { message }
+                ] if message == "boom"
+            ));
+        }
+
+        #[test]
+        fn stale_run_is_discarded_after_stop() {
+            let mut tab = sql_tab();
+            let id = tab.cells[0].cell.id.clone();
+            let (generation, cancel) = tab.begin_run(&id).unwrap();
+            assert!(tab.stop_run());
+            assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+            assert_eq!(tab.running, None);
+            let installed = tab.finish_run(
+                &id,
+                generation,
+                std::time::Duration::ZERO,
+                &[result_set()],
+                None,
+                100,
+            );
+            assert!(!installed);
+            assert!(tab.cells[0].cell.outputs.is_empty());
+            assert_eq!(tab.cells[0].cell.execution_count, None);
+            assert!(!tab.stop_run());
+        }
+
+        #[test]
+        fn result_follows_a_moved_cell() {
+            let mut tab = sql_tab();
+            let id = tab.cells[0].cell.id.clone();
+            let (generation, _) = tab.begin_run(&id).unwrap();
+            tab.move_cell(0, 1);
+            assert!(tab.finish_run(
+                &id,
+                generation,
+                std::time::Duration::ZERO,
+                &[result_set()],
+                None,
+                100
+            ));
+            assert_eq!(tab.cells[1].cell.execution_count, Some(1));
+            assert_eq!(tab.cells[0].cell.execution_count, None);
+        }
+
+        #[test]
+        fn result_grids_are_handed_back_when_replaced_or_removed() {
+            let mut tab = sql_tab();
+            let first = tab.cells[0].cell.id.clone();
+            let second = tab.cells[1].cell.id.clone();
+            assert!(
+                tab.replace_result_grids(&first, vec![Some(1), None, Some(2)])
+                    .is_empty()
+            );
+            assert!(tab.replace_result_grids(&second, vec![Some(3)]).is_empty());
+
+            assert_eq!(tab.replace_result_grids(&first, vec![Some(4)]), vec![1, 2]);
+
+            // A cell that is gone cannot own the new grids.
+            assert_eq!(tab.replace_result_grids("missing", vec![Some(5)]), vec![5]);
+
+            assert_eq!(tab.remove_cell(1), vec![3]);
+            assert!(tab.remove_cell(9).is_empty());
+            assert_eq!(tab.take_result_grids(), vec![4]);
+        }
+
+        #[test]
+        fn taking_result_grids_keeps_outputs() {
+            let mut tab = sql_tab();
+            let id = tab.cells[0].cell.id.clone();
+            let (generation, _) = tab.begin_run(&id).unwrap();
+            assert!(tab.finish_run(
+                &id,
+                generation,
+                std::time::Duration::ZERO,
+                &[result_set()],
+                None,
+                100
+            ));
+            let _ = tab.replace_result_grids(&id, vec![Some(7)]);
+            let second = tab.cells[1].cell.id.clone();
+            let _ = tab.replace_result_grids(&second, vec![None, Some(8)]);
+            assert_eq!(tab.take_result_grids(), vec![7, 8]);
+            assert!(tab.take_result_grids().is_empty());
+            assert!(tab.cells.iter().all(|state| state.result_grids.is_empty()));
+            assert_eq!(tab.cells[0].cell.outputs.len(), 1);
+        }
+
+        #[test]
+        fn deleting_a_connection_shifts_or_unbinds() {
+            let mut tab = sql_tab();
+            tab.connection_index = Some(2);
+            assert!(!tab.connection_removed(3));
+            assert_eq!(tab.connection_index, Some(2));
+            assert!(!tab.connection_removed(0));
+            assert_eq!(tab.connection_index, Some(1));
+            assert!(tab.connection_removed(1));
+            assert_eq!(tab.connection_index, None);
+            assert!(!tab.connection_removed(0));
+            assert!(!tab.dirty);
+        }
+
+        #[test]
+        fn run_all_queues_sql_cells_and_stops_on_error_or_stop() {
+            let mut tab = sql_tab();
+            tab.insert_cell(1, rustgrid_notebook::Cell::new_markdown("# notes"));
+            let first = tab.cells[0].cell.id.clone();
+            let last = tab.cells[2].cell.id.clone();
+            assert_eq!(tab.queue_run_all(0), Some(first));
+            assert_eq!(tab.next_queued("", true), Some(last.clone()));
+            assert_eq!(tab.next_queued("", true), None);
+
+            // From a later cell only the cells below it run.
+            assert_eq!(tab.queue_run_all(1), Some(last));
+            assert_eq!(tab.next_queued("", true), None);
+
+            // A failure drops the rest and selects the failed cell.
+            let first = tab.queue_run_all(0).unwrap();
+            tab.selected = 2;
+            assert_eq!(tab.next_queued(&first, false), None);
+            assert_eq!(tab.selected, 0);
+            // A single run that fails does not move the selection.
+            assert_eq!(tab.next_queued(&tab.cells[2].cell.id.clone(), false), None);
+            assert_eq!(tab.selected, 0);
+
+            // So does Stop.
+            assert!(tab.queue_run_all(0).is_some());
+            tab.stop_run();
+            assert_eq!(tab.next_queued("", true), None);
+        }
+
+        #[test]
+        fn editor_text_marks_dirty_only_on_change() {
+            let mut tab = sql_tab();
+            let id = tab.cells[0].cell.id.clone();
+            tab.set_cell_source_by_id(&id, "select 1");
+            assert!(!tab.dirty);
+            tab.set_cell_source_by_id(&id, "select 10");
+            assert!(tab.dirty);
+            assert_eq!(tab.cells[0].cell.source, "select 10");
+        }
+
+        #[test]
+        fn running_cell_follows_inserts_moves_and_removals() {
+            let mut tab = sql_tab();
+            tab.insert_cell(2, rustgrid_notebook::Cell::new_sql("select 3"));
+            let id = tab.cells[1].cell.id.clone();
+            tab.begin_run(&id).unwrap();
+            assert_eq!(tab.running, Some(1));
+
+            tab.insert_cell(0, rustgrid_notebook::Cell::new_sql("first"));
+            assert_eq!(tab.running, Some(2));
+            tab.move_cell(2, 0);
+            assert_eq!(tab.running, Some(0));
+            tab.move_cell(1, 3);
+            assert_eq!(tab.running, Some(0));
+            tab.move_cell(3, 0);
+            assert_eq!(tab.running, Some(1));
+            assert_eq!(tab.cells[1].cell.id, id);
+
+            // The running cell cannot be removed; removing one above it shifts it.
+            assert!(tab.remove_cell(1).is_empty());
+            assert_eq!(tab.cells.len(), 4);
+            let _ = tab.remove_cell(0);
+            assert_eq!(tab.running, Some(0));
+            assert_eq!(tab.cells[0].cell.id, id);
+        }
+
+        #[test]
+        fn changing_a_cell_kind_drops_its_results() {
+            use rustgrid_notebook::CellKind;
+            let mut tab = sql_tab();
+            let id = tab.cells[0].cell.id.clone();
+            let (generation, _) = tab.begin_run(&id).unwrap();
+            // The running cell keeps its kind.
+            assert!(tab.set_cell_kind(0, CellKind::Markdown).is_empty());
+            assert_eq!(tab.cells[0].cell.kind, CellKind::Sql);
+            assert!(tab.finish_run(
+                &id,
+                generation,
+                std::time::Duration::ZERO,
+                &[result_set()],
+                None,
+                100
+            ));
+            let _ = tab.replace_result_grids(&id, vec![Some(9)]);
+            tab.dirty = false;
+
+            assert_eq!(tab.set_cell_kind(0, CellKind::Markdown), vec![9]);
+            let state = &tab.cells[0];
+            assert_eq!(state.cell.kind, CellKind::Markdown);
+            assert!(state.cell.outputs.is_empty());
+            assert_eq!(state.cell.execution_count, None);
+            assert!(state.editing);
+            assert!(tab.dirty);
+            // Same kind or Raw: nothing happens.
+            assert!(tab.set_cell_kind(0, CellKind::Markdown).is_empty());
+            assert!(tab.set_cell_kind(0, CellKind::Raw).is_empty());
+            assert!(tab.set_cell_kind(0, CellKind::Sql).is_empty());
+            assert_eq!(tab.cells[0].cell.kind, CellKind::Sql);
+        }
+
+        #[test]
+        fn leaving_a_markdown_cell_renders_it() {
+            let mut tab = sql_tab();
+            tab.insert_cell(1, rustgrid_notebook::Cell::new_markdown(""));
+            assert!(tab.cells[1].editing);
+            assert_eq!(tab.selected, 1);
+            // Empty: stays in its editor.
+            assert!(tab.select_cell(0));
+            assert!(tab.cells[1].editing);
+            assert!(tab.select_cell(1));
+            let id = tab.cells[1].cell.id.clone();
+            tab.set_cell_source_by_id(&id, "# Title");
+            assert!(tab.select_cell(2));
+            assert!(!tab.cells[1].editing);
+            assert!(!tab.select_cell(2));
+            assert!(!tab.select_cell(9));
+        }
+
+        #[test]
+        fn folding_a_section_hides_its_cells_and_selecting_one_reveals_it() {
+            let mut tab = sql_tab();
+            tab.insert_cell(0, rustgrid_notebook::Cell::new_markdown("## Data"));
+            tab.insert_cell(3, rustgrid_notebook::Cell::new_markdown("## Next"));
+            // [## Data, sql, sql, ## Next]
+            tab.selected = 2;
+            assert!(tab.toggle_section(0));
+            assert_eq!(tab.hidden_cells(), vec![false, true, true, false]);
+            assert_eq!(tab.selected, 0, "the hidden selection moves to the heading");
+            assert!(!tab.toggle_section(1), "an SQL cell heads no section");
+
+            tab.select_cell(2);
+            assert_eq!(tab.hidden_cells(), vec![false; 4]);
+            assert!(!tab.cells[0].cell.is_collapsed());
+
+            // Adding below a folded heading goes after its section and keeps it folded.
+            assert!(tab.toggle_section(0));
+            assert_eq!(tab.insert_point_after(0), 3);
+            assert_eq!(tab.next_visible(0), Some(3));
+            // A cell inserted inside a folded section unfolds it.
+            tab.insert_cell(1, rustgrid_notebook::Cell::new_sql(""));
+            assert!(!tab.cells[0].cell.is_collapsed());
+        }
+
+        #[test]
+        fn saving_cleans_the_tab_and_keeps_its_binding() {
+            let mut tab = sql_tab();
+            tab.database = Some("shop".into());
+            let id = tab.cells[0].cell.id.clone();
+            tab.set_cell_source_by_id(&id, "SELECT 2");
+            assert!(tab.dirty);
+            tab.mark_saved("/tmp/a.ipynb".into(), Some("conn-1".into()));
+            assert!(!tab.dirty);
+            assert_eq!(
+                tab.path.as_deref(),
+                Some(std::path::Path::new("/tmp/a.ipynb"))
+            );
+            // A later save without a live connection keeps the id it was saved with.
+            let binding = tab.to_notebook(None).binding.expect("binding");
+            assert_eq!(binding.connection_id, "conn-1");
+            assert_eq!(binding.database.as_deref(), Some("shop"));
+        }
+
+        #[test]
+        fn failing_a_cell_records_the_error() {
+            let mut tab = sql_tab();
+            let id = tab.cells[0].cell.id.clone();
+            tab.fail_cell(&id, "not connected".into());
+            assert_eq!(tab.cells[0].error.as_deref(), Some("not connected"));
+            assert_eq!(tab.cells[0].cell.outputs.len(), 1);
+            assert!(tab.dirty);
+        }
+
+        #[test]
+        fn removing_the_only_cell_resets_selection() {
+            let mut tab =
+                NotebookTab::from_notebook(1, rustgrid_notebook::Notebook::default(), None, None);
+            assert!(tab.cells.is_empty());
+            tab.insert_cell(0, rustgrid_notebook::Cell::new_sql("a"));
+            let _ = tab.remove_cell(0);
+            assert!(tab.cells.is_empty());
+            assert_eq!(tab.selected, 0);
+        }
+    }
 
     fn columns(names: &[&str]) -> Vec<ColumnInfo> {
         names

@@ -242,6 +242,27 @@ impl AppView {
                         this.open_new_query_for_connection(index, cx);
                     }),
                 ));
+                // A notebook runs SQL cells, so key-value and document stores do not offer one.
+                if !self.driver_supports(index, DriverCapability::KeyValue)
+                    && !self.driver_supports(index, DriverCapability::Documents)
+                {
+                    items = items.child(self.context_item(
+                        "ctx-new-notebook",
+                        t!("notebook.new").to_string(),
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.context_menu = None;
+                            this.open_new_notebook_for_connection(index, cx);
+                        }),
+                    ));
+                    items = items.child(self.context_item(
+                        "ctx-open-notebook",
+                        t!("notebook.open").to_string(),
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.context_menu = None;
+                            this.open_notebook_dialog(cx);
+                        }),
+                    ));
+                }
 
                 items = items.child(PopupMenuItem::separator());
                 items =
@@ -396,6 +417,14 @@ impl AppView {
                             this.add_group(window, cx);
                         }),
                     ))
+                    .child(self.context_item(
+                        "tree-open-notebook",
+                        t!("notebook.open").to_string(),
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.context_menu = None;
+                            this.open_notebook_dialog(cx);
+                        }),
+                    ))
                     .child(PopupMenuItem::separator())
                     .child(self.import_connections_menu_item(window, cx))
                     .child(self.context_item(
@@ -519,6 +548,22 @@ impl AppView {
                         }),
                     ));
                 if !key_value && !documents {
+                    items = items.child(self.context_item(
+                        "db-new-notebook",
+                        t!("notebook.new").to_string(),
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.context_menu = None;
+                            this.open_new_notebook_for_database(ci, di, cx);
+                        }),
+                    ));
+                    items = items.child(self.context_item(
+                        "db-open-notebook",
+                        t!("notebook.open").to_string(),
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.context_menu = None;
+                            this.open_notebook_dialog(cx);
+                        }),
+                    ));
                     items = items.child(self.context_item(
                         "db-relationships",
                         t!("diagram.relationships").to_string(),
@@ -1433,6 +1478,15 @@ impl AppView {
                             cx.notify();
                         }),
                     ))
+                    .child(self.context_item(
+                        "queryfile-ctx-copy-path",
+                        t!("query.copy_path").to_string(),
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.context_menu = None;
+                            this.copy_query_path(index, cx);
+                            cx.notify();
+                        }),
+                    ))
                     .child(PopupMenuItem::separator())
                     .child(self.context_item(
                         "queryfile-ctx-refresh",
@@ -1551,6 +1605,14 @@ impl AppView {
                         cx.listener(|this, _event, _window, cx| {
                             this.context_menu = None;
                             this.open_new_query(cx);
+                        }),
+                    ))
+                    .child(self.context_item(
+                        "querylist-ctx-import",
+                        t!("query.import").to_string(),
+                        cx.listener(|this, _event, _window, cx| {
+                            this.context_menu = None;
+                            this.import_query_files_dialog(cx);
                         }),
                     ))
                     .child(PopupMenuItem::separator())

@@ -221,6 +221,20 @@ not a later refactor.
   drag-time fallback), `History` is a capped snapshot undo/redo with a saved marker, `graphml`
   reads/writes the lossless `rg.*` keys plus yFiles graphics so yEd opens the same file, and
   `to_svg` renders the export. See `docs/diagrams.md`.
+- `crates/rustgrid-notebook` — the engine-agnostic **SQL notebook** model and its Jupyter `.ipynb`
+  mapping (no GPUI, no drivers). `read_ipynb` / `write_ipynb` speak nbformat 4.5 in **JupySQL**'s
+  shape: an SQL cell is a code cell starting with `%%sql` (the line's arguments kept verbatim in
+  `magic_args`, never interpreted), any other code cell is a `Raw` cell kept as it is, a
+  `%load_ext sql` cell is added when none loads the extension (the app keeps a pure loader cell,
+  `Cell::is_sql_extension_loader`, out of the cell list and writes it back first), a code cell tagged `parameters` whose lines are all
+  `name = literal` is a `Parameters` cell (`params.rs`: parse/format the Python literals and
+  `substitute` `{{name}}` as plain text, as JupySQL does — not a bound parameter), results are `execute_result`
+  `text/html` + `text/plain` tables (`results_to_outputs`, capped by a row count), and everything
+  unmodelled (metadata, unknown outputs, top-level keys) round-trips. `metadata.rustgrid` holds only
+  the connection's **profile id**, database and schema (a test asserts no host/user/password reaches
+  the file). `sections.rs` computes Colab/JupyterLab-style collapsible sections from Markdown
+  heading levels, stored under JupyterLab's `jp-MarkdownHeadingCollapsed` cell metadata. See
+  `docs/notebooks.md`.
 - `crates/rustgrid-app` — GPUI binary `RustGrid`: `src/app/` is the view/render layer, split
   by feature (`mod.rs` holds `AppView`, its state, the `Render` entry, free helpers and
   tests; the rest are `impl AppView` submodules: `tree`, `database`, `db_dialog`, `objects`,
@@ -228,6 +242,8 @@ not a later refactor.
   `grid_commit`, `grid_view`, `grid_cell`, `grid_scroll`, `grid_toolbar`, `dialogs`,
   `export`, `import`, `routine`, `routine_view`, `view`, `view_view`, `widgets`, `form`, `diagram`, `diagram_view`,
   `diagram_panel`, `diagram_wizard`). New view code goes in the matching submodule, **not** `mod.rs`.
+  `export`, `import`, `query_import`, `routine`, `routine_view`, `view`, `view_view`, `notebook`, `notebook_view`,
+  `widgets`, `form`). New view code goes in the matching submodule, **not** `mod.rs`.
   `ui/` is the internal design system (buttons, scrollbars, text fields, dropdowns, ...) and the
   wrapper layer over gpui-kit: put shared chrome there, never one-off `div`s in feature code. Several subtrees are child
   `Entity` views wired through `WeakEntity<AppView>` + `notify_*` invalidation: the Tables/Views
@@ -953,8 +969,11 @@ shadcn chrome described above. Implemented today:
    the tab bar itself (or during its entity update) would borrow it a second time. The tab context
    menu's 关闭右侧 closes every tab to the right of the clicked one.
    Dragging a file onto the window (or onto `RustGrid.exe`, which forwards it to the running
-   instance) opens it through the generic drop frame in `app/file_drop.rs`; SQLite is the only
-   recognised format today, and `classify_dropped_file` is the extension point for the next one.
+   instance) opens it through the generic drop frame in `app/file_drop.rs`, and so does a path
+   given on the command line (`open_path` runs the same classifier). `classify_dropped_file`
+   recognises SQLite databases, `.ipynb` notebooks and `.sql` scripts and is the extension point
+   for the next format. A `.sql` is imported into the Queries list's current scope (see item 7),
+   or opened in an unsaved query tab when nothing is selected that could file it.
 2. Enumerate databases; create/edit/delete a database (charset + collation) and edit defaults
 3. Per database, list tables and views
 4. Show a selected table's data in a grid with **pagination** — display only, **no editing** yet
@@ -993,8 +1012,16 @@ shadcn chrome described above. Implemented today:
    to sort). The list is scoped by the connection tree's selection — a selected database shows only
    that database's queries, a selected connection shows all of its databases, and any other
    selection shows every saved query. Rows open with a double-click and are deleted through the
-   shared confirm dialog. They persist in the config dir's `queries.json` (`SavedQuery`, keyed by
-   connection profile id + database name).
+   shared confirm dialog. They persist as loose `.sql` files under the config dir's `queries/`
+   (`<connection id>/<database>/[<schema>/]<name>.sql`, group queries under `_groups/<group id>/`;
+   `ConfigStore::query_file_path`). The toolbar's **Show in Folder** reveals the selected file (or
+   the scope's folder); on Linux `reveal_in_file_manager` asks the file manager to select it
+   through `org.freedesktop.FileManager1.ShowItems` (`gdbus`, no new dependency) and falls back to
+   opening the folder. A row's tooltip is its full path and its menu has **Copy Path**.
+   **Import…** (toolbar and the list's blank-area menu, `app/query_import.rs`) copies picked
+   `.sql` files into the current scope — UTF-8 with the Import Wizard's GB18030 fallback
+   (`rustgrid_import::decode_text`), never over an existing query (` (2)`, ` (3)` suffixes), and
+   refusing files over 10 MB (that is Run SQL File's job).
 8. Table export wizard: with a table selected, **Export Wizard** (object toolbar / table context
    menu) opens a separate OS window walking four pages — P1 format (`.xlsx`/`.csv`/`.sql`/`.txt`),
    P2 tables + output paths (native folder/file dialogs via `rfd`, defaulting to the desktop),
@@ -1364,6 +1391,30 @@ shadcn chrome described above. Implemented today:
     command-line open, `SessionDiagram` hot exit, `PendingAction::CloseDiagram`); Export writes
     GraphML, SVG, or PNG rasterised with the `resvg` the GPUI engine already pulls in (1×–3×,
     16 384 px per side). See `docs/diagrams.md`.
+
+23. SQL notebooks (`crates/rustgrid-notebook` + `app/notebook.rs` / `app/notebook_view.rs`,
+    `session.rs::NotebookTab`): a notebook tab (`TabKey::Notebook`, `active_notebook`, shown after
+    queries and designers in `current_tab`) holds SQL, Markdown and read-only Raw cells. Each open
+    notebook pins **one** `ScriptSession` (`AppView::notebook_sessions`, released on the runtime
+    through `ScriptSessionGuard`), so session state carries between cells on the engines that
+    implement `script_session` (MySQL/MariaDB, PostgreSQL, SQLite, ClickHouse); a run is matched to
+    its cell **by id** and discarded when `run_generation` moved on (Stop/Restart). Result grids are
+    ordinary read-only `GridView`s (`push_query_result_grid`, `scroll_chain` so the wheel reaches the
+    notebook) whose ids the cell owns; deleting/retyping a cell hands them back through
+    `#[must_use]` returns and `remove_grids_by_id`. Cell editors are `ui::SqlEditor`s keyed by
+    `(notebook id, cell id)` with the query editor's completion (`sql_completion`). The toolbar reuses
+    the query tab's connection/database/schema pickers (`picker_binding`, `rebind_notebook`).
+    A Parameters cell is a name / value table (`NotebookCellState::param_rows`, fields in
+    `notebook_param_inputs`); an SQL cell's `{{name}}` is expanded from the parameters cells above
+    it (`NotebookTab::params_before`) before it runs, and an undefined name fails the cell.
+    Run All stops at the first failing cell and selects it.
+    Jupyter's keys are `keymap` commands in the `Notebook` group, bound at `Notebook > Input` so they
+    outrank the kit input's own Enter/Escape. Files: New Notebook (toolbar, connection/database menus),
+    Open Notebook…, drag-and-drop and command-line paths (`file_drop.rs::open_path`), Save / Save As
+    (default `ConfigStore::notebook_dir`, listed in the Queries view as `QueryFileInfo { notebook }`),
+    the unsaved-close prompt (`PendingAction::CloseNotebook`), session restore (`SessionNotebook`,
+    with the unsaved `.ipynb` text as hot exit) and Options → General → Notebooks (save outputs, rows
+    kept per result). Redis/MongoDB connections offer no notebook. See `docs/notebooks.md`.
 
 Still out of scope: engines other than MySQL, MariaDB, SQLite, SQL Server, PostgreSQL, Oracle,
 ClickHouse and Redis, and the disabled placeholder UI

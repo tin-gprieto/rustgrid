@@ -177,6 +177,21 @@ const DIAGRAM_CONTEXT: &str = "Diagram";
 /// Key context of a whole diagram tab (toolbar, canvas and panel): Save works from anywhere in it.
 const DIAGRAM_TAB_CONTEXT: &str = "DiagramTab";
 
+// Notebook cell actions (Jupyter's keys): run the cell, run and move to the next one, run and
+// insert a cell below, and leave a Markdown cell's editor. Handled on each cell's editor wrapper,
+// so they act on the cell being typed in.
+gpui::actions!(
+    notebook,
+    [
+        NotebookRunCell,
+        NotebookRunAdvance,
+        NotebookRunInsert,
+        NotebookLeaveEdit,
+        NotebookSave,
+        NotebookSaveAs
+    ]
+);
+
 // Workspace-wide commands, handled on the main window's root (`WORKSPACE_CONTEXT`), so they work
 // from any pane.
 gpui::actions!(
@@ -379,6 +394,16 @@ const QUERY_EDITOR_CONTEXT: &str = "QueryEditor";
 /// The editor's own `Input` context as seen from the query editor, for key bindings that must tie
 /// with the kit's text-input bindings and outrank them (later bindings win at equal depth).
 const QUERY_EDITOR_INPUT_CONTEXT: &str = "QueryEditor > Input";
+
+/// Key context of the whole notebook page (toolbar + cells), for Save / Save As.
+const NOTEBOOK_VIEW_CONTEXT: &str = "NotebookView";
+
+/// Key context of a notebook cell's editor wrapper (`notebook_view.rs`).
+const NOTEBOOK_CONTEXT: &str = "Notebook";
+
+/// The cell editor's own `Input` inside [`NOTEBOOK_CONTEXT`]: the notebook's Enter/Escape commands
+/// are bound here so they outrank the kit's text-input bindings for the same keys.
+const NOTEBOOK_INPUT_CONTEXT: &str = "Notebook > Input";
 
 /// The stable settings key for the Queries tab's remembered list layout.
 pub(super) const VIEW_PAGE_QUERIES: &str = "queries";
@@ -623,6 +648,9 @@ struct QueryFileInfo {
     size: u64,
     created: Option<std::time::SystemTime>,
     modified: Option<std::time::SystemTime>,
+    /// A notebook (`notebooks/<connection_id>/<name>.ipynb`) rather than a `.sql` query. It is
+    /// filed per connection, so `database` is empty and it shows for every database of it.
+    notebook: bool,
 }
 
 /// A saved-query column the Queries 详细列表 can sort by.
@@ -1635,6 +1663,7 @@ enum TabKey {
     Query(u64),
     Design(u64),
     Diagram(u64),
+    Notebook(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1643,6 +1672,7 @@ enum TabTarget {
     Query(usize),
     Design(usize),
     Diagram(usize),
+    Notebook(usize),
 }
 
 struct TabMenu {
@@ -1932,6 +1962,9 @@ struct GridView {
     app: WeakEntity<AppView>,
     runtime: Arc<Runtime>,
     theme: Theme,
+    /// The grid sits inside a scrolling page (a notebook cell's output): the vertical wheel scrolls
+    /// its rows while they can move and otherwise reaches the page, instead of walking the cursor.
+    scroll_chain: bool,
 
     hscroll: ScrollHandle,
     hscroll_grab: Option<f32>,
@@ -2412,6 +2445,8 @@ enum PendingAction {
     CloseDesign { index: usize },
     /// Close the diagram tab with this id.
     CloseDiagram { id: u64 },
+    /// Close the notebook with this id (an id, not an index: tabs can shift meanwhile).
+    CloseNotebook { id: u64 },
     /// Close every query/design tab (the tab menu's Close All).
     CloseAllTabs,
     /// Close every tab except `keep` (the tab menu's Close Others).
@@ -2626,6 +2661,22 @@ pub struct AppView {
     /// The ribbon's Design menu is open, anchored under the Design button (its window bounds).
     design_menu_open: bool,
     design_menu_anchor: Rc<RefCell<Bounds<Pixels>>>,
+    /// Open SQL notebook tabs.
+    notebooks: Vec<crate::session::NotebookTab>,
+    /// The notebook tab shown now, indexed into `notebooks`. Cleared wherever `active_design` is,
+    /// and checked right after it, so a notebook tab behaves like a designer tab.
+    active_notebook: Option<usize>,
+    /// The editor of each SQL cell, by (notebook id, cell id): cell ids are only unique within a
+    /// notebook (the same file can be open twice), and keying by id survives moving a cell.
+    notebook_editors: std::collections::HashMap<(u64, String), Entity<ui::SqlEditor>>,
+    /// The name / value fields of the notebooks' parameters cells, keyed by (notebook id, cell
+    /// id, row, value field). A cell's fields are dropped whenever its rows are added or removed.
+    notebook_param_inputs:
+        std::collections::HashMap<(u64, String, usize, bool), Entity<ui::TextInput>>,
+    next_notebook_id: u64,
+    /// The pinned database session of each notebook, by notebook id. Kept apart from the tab
+    /// because a session is not `Clone` and is not tab state.
+    notebook_sessions: std::collections::HashMap<u64, runsql::ScriptSessionGuard>,
     /// Saved queries, as individual `.sql` files under the config dir's `queries/` tree.
     query_files: Vec<QueryFileInfo>,
     /// The saved query highlighted in the Queries list, indexed into `query_files`. This is the
@@ -2902,6 +2953,10 @@ pub struct AppView {
     max_statements_per_run: u32,
     /// Stop a script at its first failing statement (Options → General).
     stop_on_error: bool,
+    /// Write cell results into saved notebooks (Options → General).
+    notebook_save_outputs: bool,
+    /// The most rows a notebook cell keeps as its output, 0 for no limit (Options → General).
+    notebook_output_max_rows: u32,
     /// Each query tab's 信息 text, in a read-only editor (select, Shift+arrows, Ctrl+C), by tab id.
     query_info_editors: std::collections::HashMap<u64, Entity<ui::SqlEditor>>,
     /// A group query's current connection/statement error, in a read-only editor (select and
@@ -3056,6 +3111,9 @@ pub struct AppView {
     /// The staged 常规 page statement limit (as typed) and stop-on-error toggle, applied on OK.
     options_max_statements: String,
     options_max_statements_input: Option<Entity<TextInput>>,
+    options_notebook_save_outputs: bool,
+    options_notebook_rows: String,
+    options_notebook_rows_input: Option<Entity<TextInput>>,
     options_stop_on_error: bool,
     /// The Options window's right-click menu on a setting: where, and the setting's label.
     options_copy_menu: Option<(Point<Pixels>, String)>,
@@ -3375,11 +3433,14 @@ mod info_pane;
 mod keymap;
 pub(crate) mod line_edit;
 mod list_ops;
+mod notebook;
+mod notebook_view;
 mod objects;
 mod options;
 mod privilege_manager;
 mod query;
 mod query_editor;
+mod query_import;
 mod query_view;
 pub(crate) mod redis_lex;
 mod routine;
@@ -3599,6 +3660,8 @@ impl AppView {
             // later, wins; the handler lets the keystroke fall through to the kit when no menu is
             // open (see `AppView::render_query_editor`).
             KeyBinding::new("tab", AcceptCompletion, Some(QUERY_EDITOR_INPUT_CONTEXT)),
+            // The same for a notebook's SQL cells.
+            KeyBinding::new("tab", AcceptCompletion, Some(NOTEBOOK_INPUT_CONTEXT)),
         ]);
         // Every user command's keystrokes: built-in defaults, replaced by the settings' overrides,
         // and re-bound when the Options window applies a change.
@@ -3629,7 +3692,7 @@ impl AppView {
                 let opened = this.update(cx, |view, cx| {
                     view.pending_activate = true;
                     for path in paths {
-                        view.open_sqlite_path(path, cx);
+                        view.open_path(path, cx);
                     }
                     cx.notify();
                 });
@@ -3743,6 +3806,12 @@ impl AppView {
             diagram_wizard: None,
             design_menu_open: false,
             design_menu_anchor: Rc::new(RefCell::new(Bounds::default())),
+            notebooks: Vec::new(),
+            active_notebook: None,
+            notebook_editors: std::collections::HashMap::new(),
+            notebook_param_inputs: std::collections::HashMap::new(),
+            next_notebook_id: 0,
+            notebook_sessions: std::collections::HashMap::new(),
             query_files,
             saved_query_selected: None,
             query_selection: ListSelection::default(),
@@ -3926,6 +3995,8 @@ impl AppView {
             max_statements_per_run: settings.max_statements_per_run,
             stop_on_error: settings.stop_on_error,
             update_source: settings.update_source,
+            notebook_save_outputs: settings.notebook_save_outputs,
+            notebook_output_max_rows: settings.notebook_output_max_rows,
             query_info_editors: std::collections::HashMap::new(),
             batch_error_editors: std::collections::HashMap::new(),
             last_shown_tab: None,
@@ -4081,6 +4152,9 @@ impl AppView {
             backup_sort: DetailSort::default(),
             options_max_statements: settings.max_statements_per_run.to_string(),
             options_max_statements_input: None,
+            options_notebook_save_outputs: settings.notebook_save_outputs,
+            options_notebook_rows: settings.notebook_output_max_rows.to_string(),
+            options_notebook_rows_input: None,
             options_stop_on_error: settings.stop_on_error,
             options_update_source: settings.update_source,
             options_copy_menu: None,
@@ -4597,6 +4671,8 @@ impl AppView {
             stop_on_error: self.stop_on_error,
             update_source: self.update_source,
             recent_diagrams: self.recent_diagrams.clone(),
+            notebook_save_outputs: self.notebook_save_outputs,
+            notebook_output_max_rows: self.notebook_output_max_rows,
         }) {
             // Preferences failing to persist is not worth a modal; note it in the log line only.
             let _ = error;
@@ -4802,6 +4878,7 @@ impl AppView {
             .flatten()
             // The result/信息 log is deliberately not zoomed; it stays at its fixed 12px.
             .chain(self.preview_editors.values())
+            .chain(self.notebook_editors.values())
             .cloned()
             .collect()
     }
@@ -4828,8 +4905,15 @@ impl AppView {
         let size = self.editor_font_size();
         let word_wrap = self.editor_word_wrap;
         let line_numbers = self.editor_line_numbers;
-        let query_editors = self.query_editors.clone();
-        for editor in query_editors.into_iter().flatten() {
+        // Notebook cell editors are full editors too, so they follow the same settings.
+        let query_editors: Vec<_> = self
+            .query_editors
+            .iter()
+            .flatten()
+            .chain(self.notebook_editors.values())
+            .cloned()
+            .collect();
+        for editor in query_editors {
             editor.update(cx, |editor, cx| {
                 editor.set_display_options(font.clone(), size, line_numbers, word_wrap, window, cx)
             });
@@ -5192,11 +5276,20 @@ impl AppView {
         self.tree_layout.hash(&mut hasher);
         self.active_grid.hash(&mut hasher);
         self.active_design.hash(&mut hasher);
+        self.active_notebook.hash(&mut hasher);
         self.active_query.hash(&mut hasher);
         self.active_diagram.hash(&mut hasher);
         // Diagram tab titles: name, file and the unsaved marker.
         for tab in &self.diagrams {
             tab.title(cx).hash(&mut hasher);
+        }
+        // Notebook tab titles: file name, binding and the unsaved marker.
+        for notebook in &self.notebooks {
+            notebook.id.hash(&mut hasher);
+            notebook.path.hash(&mut hasher);
+            notebook.connection_index.hash(&mut hasher);
+            notebook.database.hash(&mut hasher);
+            notebook.dirty.hash(&mut hasher);
         }
         self.grids.len().hash(&mut hasher);
         for grid in &self.grids {
@@ -5449,6 +5542,7 @@ impl AppView {
             && self.active_query.is_none()
             && self.active_design.is_none()
             && self.active_diagram.is_none()
+            && self.active_notebook.is_none()
             && let Some(pane) = self.object_pane.clone()
         {
             div()
@@ -5889,7 +5983,7 @@ impl Render for AppView {
                             window.focus(&focus, cx);
                         }
                     }
-                    Some(TabTarget::Design(_)) => {}
+                    Some(TabTarget::Design(_)) | Some(TabTarget::Notebook(_)) => {}
                 }
             }
         }

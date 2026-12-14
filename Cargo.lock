@@ -8163,6 +8163,7 @@ dependencies = [
  "rustgrid-import",
  "rustgrid-mongodb",
  "rustgrid-mysql",
+ "rustgrid-notebook",
  "rustgrid-odbc",
  "rustgrid-oracle",
  "rustgrid-postgresql",
@@ -8293,6 +8294,16 @@ dependencies = [
  "rustgrid-tunnel",
  "sqlx",
  "tokio",
+]
+
+[[package]]
+name = "rustgrid-notebook"
+version = "0.1.24"
+dependencies = [
+ "rustgrid-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

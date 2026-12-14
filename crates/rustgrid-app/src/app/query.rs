@@ -142,7 +142,7 @@ impl AppView {
 
     /// The group selected in the connection tree, when the selection is exactly that group row
     /// (a plain click replaces the selection, so no connection row is included).
-    fn single_selected_group(&self, cx: &App) -> Option<u64> {
+    pub(super) fn single_selected_group(&self, cx: &App) -> Option<u64> {
         let items = self.tree_selection.items();
         if items.len() == 1 {
             return items[0].strip_prefix("group-")?.parse().ok();
@@ -177,6 +177,7 @@ impl AppView {
         self.active_grid = None;
         self.active_design = None;
         self.active_diagram = None;
+        self.active_notebook = None;
         self.clear_object_search_unless_kept(cx);
         self.query_focus_pending = true;
         self.main_tab = MainTab::Queries;
@@ -262,6 +263,7 @@ impl AppView {
         self.active_grid = None;
         self.active_design = None;
         self.active_diagram = None;
+        self.active_notebook = None;
         // Switching to a query tab clears every list's search unless 保留对象搜索 keeps them.
         self.clear_object_search_unless_kept(cx);
         self.query_focus_pending = true;
@@ -282,6 +284,7 @@ impl AppView {
         }
         self.active_design = None;
         self.active_diagram = None;
+        self.active_notebook = None;
         self.active_grid = self
             .queries
             .get(index)
@@ -374,6 +377,7 @@ impl AppView {
             TabTarget::Query(index) => self.close_query(index, cx),
             TabTarget::Design(index) => self.close_design(index, cx),
             TabTarget::Diagram(index) => self.request_close_diagram(index, cx),
+            TabTarget::Notebook(index) => self.request_close_notebook(index, cx),
         }
     }
 
@@ -398,6 +402,7 @@ impl AppView {
                     self.close_design_now(self.designs.len() - 1, cx);
                 }
                 self.close_all_diagrams(cx);
+                self.close_all_notebooks(cx);
                 let mut index = self.grids.len();
                 while index > 0 {
                     index -= 1;
@@ -423,6 +428,7 @@ impl AppView {
                     self.close_design_now(self.designs.len() - 1, cx);
                 }
                 self.close_all_diagrams(cx);
+                self.close_all_notebooks(cx);
                 let mut index = self.queries.len();
                 while index > 0 {
                     index -= 1;
@@ -445,6 +451,7 @@ impl AppView {
                     self.close_grid(self.grids.len() - 1, cx);
                 }
                 self.close_all_diagrams(cx);
+                self.close_all_notebooks(cx);
                 let mut index = self.designs.len();
                 while index > 0 {
                     index -= 1;
@@ -472,6 +479,7 @@ impl AppView {
                 while !self.designs.is_empty() {
                     self.close_design_now(self.designs.len() - 1, cx);
                 }
+                self.close_all_notebooks(cx);
                 let others: Vec<u64> = self
                     .diagrams
                     .iter()
@@ -485,6 +493,33 @@ impl AppView {
                     keep_id.and_then(|id| self.diagrams.iter().position(|tab| tab.id == id))
                 {
                     self.activate_diagram(position, cx);
+                }
+            }
+            TabTarget::Notebook(keep) => {
+                let keep_id = self.notebooks.get(keep).map(|tab| tab.id);
+                while !self.queries.is_empty() {
+                    self.close_query_now(self.queries.len() - 1, cx);
+                }
+                while !self.grids.is_empty() {
+                    self.close_grid(self.grids.len() - 1, cx);
+                }
+                while !self.designs.is_empty() {
+                    self.close_design_now(self.designs.len() - 1, cx);
+                }
+                self.close_all_diagrams(cx);
+                let others: Vec<u64> = self
+                    .notebooks
+                    .iter()
+                    .map(|tab| tab.id)
+                    .filter(|id| Some(*id) != keep_id)
+                    .collect();
+                for id in others {
+                    self.close_notebook(id, cx);
+                }
+                if let Some(position) =
+                    keep_id.and_then(|id| self.notebooks.iter().position(|tab| tab.id == id))
+                {
+                    self.activate_notebook(position, cx);
                 }
             }
         }
@@ -511,6 +546,7 @@ impl AppView {
             self.close_design_now(self.designs.len() - 1, cx);
         }
         self.close_all_diagrams(cx);
+        self.close_all_notebooks(cx);
     }
 
     pub(super) fn query_connection_options(&self) -> Vec<(String, String)> {
@@ -692,21 +728,32 @@ impl AppView {
         }
     }
 
-    pub(super) fn sync_query_combos(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(active) = self.active_query else {
-            return;
-        };
-        let Some(tab) = self.queries.get(active) else {
-            return;
-        };
-        // A group query has no single connection/database/schema picker; its target chip is drawn
-        // by `render_query_view` instead.
-        if tab.batch.is_some() {
-            return;
+    /// The connection/database/schema the shared pickers show: the shown query tab's, or the
+    /// shown notebook's. A group query has none (its target chip is drawn instead).
+    fn picker_binding(&self) -> Option<(Option<usize>, Option<String>, Option<String>)> {
+        if let Some(active) = self.active_query {
+            let tab = self.queries.get(active)?;
+            if tab.batch.is_some() {
+                return None;
+            }
+            return Some((
+                tab.connection_index,
+                tab.database.clone(),
+                tab.schema.clone(),
+            ));
         }
-        let connection_index = tab.connection_index;
-        let database = tab.database.clone();
-        let schema = tab.schema.clone();
+        let tab = self.notebooks.get(self.active_notebook?)?;
+        Some((
+            tab.connection_index,
+            tab.database.clone(),
+            tab.schema.clone(),
+        ))
+    }
+
+    pub(super) fn sync_query_combos(&mut self, cx: &mut Context<'_, Self>) {
+        let Some((connection_index, database, schema)) = self.picker_binding() else {
+            return;
+        };
         let has_connection = connection_index.is_some();
         let connection_selected = connection_index
             .map(|index| index.to_string())
@@ -750,7 +797,12 @@ impl AppView {
             && let Some(first) = schema_options.first().map(|option| option.value.clone())
         {
             schema_selected = Some(first.clone());
-            if let Some(tab) = self.queries.get_mut(active) {
+            if let Some(active) = self.active_query {
+                if let Some(tab) = self.queries.get_mut(active) {
+                    tab.schema = Some(first);
+                }
+            } else if let Some(tab) = self.active_notebook.and_then(|i| self.notebooks.get_mut(i)) {
+                // The default, not a user edit: the notebook stays clean.
                 tab.schema = Some(first);
             }
         }
@@ -784,17 +836,20 @@ impl AppView {
     }
 
     pub(super) fn query_connection_selected(&mut self, value: &str, cx: &mut Context<'_, Self>) {
-        let Some(index) = self.active_query else {
-            return;
-        };
         let connection_index = value.parse::<usize>().ok();
         let database = connection_index.and_then(|index| self.default_query_database(index, cx));
         let schema = connection_index
             .and_then(|index| self.default_query_schema(cx, index, database.as_deref()));
-        if let Some(tab) = self.queries.get_mut(index) {
-            tab.connection_index = connection_index;
-            tab.database = database;
-            tab.schema = schema;
+        if let Some(index) = self.active_query {
+            if let Some(tab) = self.queries.get_mut(index) {
+                tab.connection_index = connection_index;
+                tab.database = database;
+                tab.schema = schema;
+            }
+        } else if let Some(index) = self.active_notebook {
+            self.rebind_notebook(index, connection_index, database, schema, cx);
+        } else {
+            return;
         }
         if let Some(connection_index) = connection_index
             && !matches!(
@@ -810,21 +865,32 @@ impl AppView {
     }
 
     pub(super) fn query_database_selected(&mut self, value: &str, cx: &mut Context<'_, Self>) {
-        if let Some(index) = self.active_query
-            && let Some(tab) = self.queries.get_mut(index)
-        {
-            tab.database = Some(value.to_string());
-            // The old schema may not exist in the new database.
-            tab.schema = None;
+        if let Some(index) = self.active_query {
+            if let Some(tab) = self.queries.get_mut(index) {
+                tab.database = Some(value.to_string());
+                // The old schema may not exist in the new database.
+                tab.schema = None;
+            }
+        } else if let Some(index) = self.active_notebook {
+            let connection = self
+                .notebooks
+                .get(index)
+                .and_then(|tab| tab.connection_index);
+            self.rebind_notebook(index, connection, Some(value.to_string()), None, cx);
         }
         cx.notify();
     }
 
     pub(super) fn query_schema_selected(&mut self, value: &str, cx: &mut Context<'_, Self>) {
-        if let Some(index) = self.active_query
-            && let Some(tab) = self.queries.get_mut(index)
+        if let Some(index) = self.active_query {
+            if let Some(tab) = self.queries.get_mut(index) {
+                tab.schema = Some(value.to_string());
+            }
+        } else if let Some(index) = self.active_notebook
+            && let Some(tab) = self.notebooks.get(index)
         {
-            tab.schema = Some(value.to_string());
+            let (connection, database) = (tab.connection_index, tab.database.clone());
+            self.rebind_notebook(index, connection, database, Some(value.to_string()), cx);
         }
         cx.notify();
     }
@@ -926,37 +992,15 @@ impl AppView {
             return;
         };
 
-        // The statements as sent: only comments the engine accepts (`//`, `--x` on MySQL and an
-        // unclosed `/*` are not), so what the editor shows commented out never runs. MySQL is cut
-        // by RustGrid's own scanner (it knows `DELIMITER` and routine bodies); other engines by
-        // their driver's.
-        let statements: Vec<String> = if mysql {
-            sql_lex::split_script(&original, true)
-                .into_iter()
-                .map(|range| {
-                    sql_lex::prepare_for_server(&original[range], true)
-                        .trim()
-                        .to_string()
-                })
-                .filter(|statement| sql_lex::has_code(statement, true))
-                .collect()
-        } else {
-            connection.split_statements(&sql_lex::prepare_for_server(&original, false))
-        };
+        let (statements, skipped) = split_for_run(
+            &original,
+            &connection,
+            mysql,
+            self.max_statements_per_run as usize,
+        );
         if statements.is_empty() {
             return;
         }
-        // The statement limit runs the first statements and skips the rest, with a notice on the
-        // 信息 tab that links to the setting.
-        let mut statements = statements;
-        let limit = self.max_statements_per_run as usize;
-        let skipped = if limit > 0 && statements.len() > limit {
-            let skipped = statements.len() - limit;
-            statements.truncate(limit);
-            skipped
-        } else {
-            0
-        };
         let executable = statements.join(";\n");
         let stop_on_error = self.stop_on_error;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -995,8 +1039,7 @@ impl AppView {
                     })
                     .await
             };
-            let mut outcomes: Vec<(String, std::time::Duration, Result<Vec<QueryResult>, Error>)> =
-                Vec::with_capacity(statements.len());
+            let mut outcomes: Vec<StatementOutcome> = Vec::with_capacity(statements.len());
             let mut session = super::runsql::ScriptSessionGuard {
                 runtime: runtime.clone(),
                 session: None,
@@ -1019,49 +1062,18 @@ impl AppView {
                     statements = Vec::new().into_iter();
                 }
             }
-            for statement in statements {
-                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    break;
-                }
-                let begun = std::time::Instant::now();
-                let result = if let Some(active) = session.take() {
-                    let sql = statement.clone();
-                    match runtime
-                        .spawn(async move {
-                            let mut active = active;
-                            let result = active.execute_many(&sql).await;
-                            (result, active)
-                        })
-                        .await
-                    {
-                        Ok((result, returned)) => {
-                            session.restore(returned);
-                            result
-                        }
-                        Err(error) => Err(Error::other(error)),
-                    }
-                } else {
-                    let connection = connection.clone();
-                    let database = database.clone();
-                    let sql = statement.clone();
-                    match runtime
-                        .spawn(async move {
-                            connection
-                                .execute_query_many(database.as_deref(), &sql)
-                                .await
-                        })
-                        .await
-                    {
-                        Ok(result) => result,
-                        Err(error) => Err(Error::other(error)),
-                    }
-                };
-                let failed = result.is_err();
-                outcomes.push((statement, begun.elapsed(), result));
-                if failed && stop_on_error {
-                    break;
-                }
-            }
+            outcomes.extend(
+                run_statements(
+                    &runtime,
+                    &mut session,
+                    &connection,
+                    database.as_deref(),
+                    statements,
+                    &cancel,
+                    stop_on_error,
+                )
+                .await,
+            );
             drop(session);
             let elapsed = started.elapsed();
 
@@ -1967,6 +1979,82 @@ impl AppView {
         cx.notify();
     }
 
+    /// Create the read-only-or-editable grid for one query result set, register it in
+    /// `AppView::grids` and return its id. Used by the query tab and the notebook cells.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_query_result_grid(
+        &mut self,
+        connection: Arc<dyn Connection>,
+        dialect: rustgrid_core::DriverDialect,
+        connection_name: String,
+        result: QueryResult,
+        database: String,
+        table: String,
+        editable: bool,
+        elapsed: std::time::Duration,
+        cx: &mut Context<'_, Self>,
+    ) -> u64 {
+        let id = self.next_grid_id;
+        self.next_grid_id += 1;
+        let total = result.rows.len() as u64;
+        let column_widths = compute_column_widths(&result.columns, &result.rows);
+        let column_count = result.columns.len();
+        let state = GridState {
+            id,
+            connection,
+            dialect,
+            connection_name,
+            // A query result is not a table, so there is no field layout to key on.
+            connection_id: String::new(),
+            database,
+            table,
+            is_view: false,
+            key_status: None,
+            documents: false,
+            document_json: None,
+            document_key: None,
+            document_loading: false,
+            document_error: None,
+            document_edits: BTreeMap::new(),
+            page_index: 0,
+            page_size: total.max(1),
+            loading: false,
+            error: None,
+            columns: result.columns.clone(),
+            all_columns: result.columns,
+            field_layout: GridFieldLayout::default(),
+            column_order: (0..column_count).collect(),
+            visible_columns: column_count,
+            frozen_columns: Vec::new(),
+            rows: Arc::new(result.rows),
+            column_widths,
+            manual_column_widths: false,
+            total_rows: Some(total),
+            selection: None,
+            edits: BTreeMap::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            sql: Some(result.statement.clone()),
+            show_toolbar: false,
+            show_footer: true,
+            editable,
+            sort_rules: Vec::new(),
+            sort_open: false,
+            sort_draft: Vec::new(),
+            filters: Vec::new(),
+            filter_open: false,
+            filter_draft: Vec::new(),
+            elapsed: Some(elapsed),
+        };
+        let app = cx.weak_entity();
+        let runtime = self.runtime.clone();
+        let theme = self.theme;
+        let clipboard = self.grid_clipboard.clone();
+        let entity = cx.new(|cx| GridView::new(state, app, runtime, theme, clipboard, cx));
+        self.grids.push(entity);
+        id
+    }
+
     /// Install the result sets of a query run: one grid per result set, plus the per-entry state
     /// that drives the bottom result tabs and the 信息 panel.
     #[allow(clippy::too_many_arguments)]
@@ -1998,15 +2086,7 @@ impl AppView {
             .get(index)
             .map(|tab| tab.result_grids.iter().flatten().copied().collect())
             .unwrap_or_default();
-        for id in old_ids {
-            if let Some(position) = self
-                .grids
-                .iter()
-                .position(|grid| grid.read(cx).state.id == id)
-            {
-                self.grids.remove(position);
-            }
-        }
+        self.remove_grids_by_id(&old_ids, cx);
 
         match result {
             Ok(plans) => {
@@ -2056,65 +2136,17 @@ impl AppView {
                         rows_affected: result.rows_affected,
                     };
                     if result.has_result_set {
-                        let id = self.next_grid_id;
-                        self.next_grid_id += 1;
-                        let total = result.rows.len() as u64;
-                        let column_widths = compute_column_widths(&result.columns, &result.rows);
-                        let column_count = result.columns.len();
-                        let state = GridState {
-                            id,
-                            connection: connection.clone(),
+                        let id = self.push_query_result_grid(
+                            connection.clone(),
                             dialect,
-                            connection_name: connection_name.clone(),
-                            // A query result is not a table, so there is no field layout to key on.
-                            connection_id: String::new(),
+                            connection_name.clone(),
+                            result,
                             database,
                             table,
-                            is_view: false,
-                            key_status: None,
-                            documents: false,
-                            document_json: None,
-                            document_key: None,
-                            document_loading: false,
-                            document_error: None,
-                            document_edits: BTreeMap::new(),
-                            page_index: 0,
-                            page_size: total.max(1),
-                            loading: false,
-                            error: None,
-                            columns: result.columns.clone(),
-                            all_columns: result.columns,
-                            field_layout: GridFieldLayout::default(),
-                            column_order: (0..column_count).collect(),
-                            visible_columns: column_count,
-                            frozen_columns: Vec::new(),
-                            rows: Arc::new(result.rows),
-                            column_widths,
-                            manual_column_widths: false,
-                            total_rows: Some(total),
-                            selection: None,
-                            edits: BTreeMap::new(),
-                            undo: Vec::new(),
-                            redo: Vec::new(),
-                            sql: Some(result.statement.clone()),
-                            show_toolbar: false,
-                            show_footer: true,
                             editable,
-                            sort_rules: Vec::new(),
-                            sort_open: false,
-                            sort_draft: Vec::new(),
-                            filters: Vec::new(),
-                            filter_open: false,
-                            filter_draft: Vec::new(),
-                            elapsed: Some(elapsed),
-                        };
-                        let app = cx.weak_entity();
-                        let runtime = self.runtime.clone();
-                        let theme = self.theme;
-                        let clipboard = self.grid_clipboard.clone();
-                        let entity =
-                            cx.new(|cx| GridView::new(state, app, runtime, theme, clipboard, cx));
-                        self.grids.push(entity);
+                            elapsed,
+                            cx,
+                        );
                         result_grids.push(Some(id));
                     } else {
                         result_grids.push(None);
@@ -2910,7 +2942,7 @@ impl AppView {
 
     /// The parent group of the connection row selected in the tree, if any. Used to show a group's
     /// saved queries when one of its connections (rather than the group row) is selected.
-    fn selected_connection_group(&self, cx: &App) -> Option<u64> {
+    pub(super) fn selected_connection_group(&self, cx: &App) -> Option<u64> {
         let selected = self.tree_pane.read(cx).selected.clone()?;
         let index = selected.strip_prefix("conn-")?.parse::<usize>().ok()?;
         let connection_id = self.connections.get(index)?.profile.id.clone();
@@ -2938,8 +2970,9 @@ impl AppView {
                 .enumerate()
                 .filter(|(_, file)| {
                     file.connection_id == connection_id
-                        && file.database == database
-                        && query_in_scope(file, schema.as_deref())
+                        && (file.notebook
+                            || (file.database == database
+                                && query_in_scope(file, schema.as_deref())))
                 })
                 .map(|(index, _)| index)
                 .collect();
@@ -3009,6 +3042,11 @@ impl AppView {
         let Some(file) = self.query_files.get(index) else {
             return;
         };
+        if file.notebook {
+            let path = file.path.clone();
+            self.open_notebook_path(path, cx);
+            return;
+        }
         let connection_id = file.connection_id.clone();
         let database = file.database.clone();
         let name = file.name.clone();
@@ -3215,7 +3253,16 @@ impl AppView {
             } else {
                 return;
             };
+        let notebook = super::file_drop::has_notebook_extension(&clipboard.path);
+        // A notebook is filed per connection, so it cannot be pasted into a group.
+        if notebook && group_id.is_some() {
+            return;
+        }
         let path_of = |name: &str| match group_id {
+            _ if notebook => self
+                .config
+                .notebook_dir(Some(&connection_id))
+                .join(format!("{name}.ipynb")),
             Some(group_id) => self.config.group_query_file_path(group_id, name),
             None => self
                 .config
@@ -3234,6 +3281,9 @@ impl AppView {
                 dest = path_of(&name);
                 number += 1;
             }
+        }
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
         }
         match std::fs::copy(&clipboard.path, &dest) {
             Ok(_) => {
@@ -3344,7 +3394,10 @@ impl AppView {
         let group_id = file.group_id;
         let database = file.database.clone();
         let schema = file.schema.clone();
-        let new_path = if let Some(group_id) = group_id {
+        let notebook = file.notebook;
+        let new_path = if notebook {
+            old_path.with_file_name(format!("{new_name}.ipynb"))
+        } else if let Some(group_id) = group_id {
             self.config.group_query_file_path(group_id, &new_name)
         } else {
             self.config
@@ -3357,6 +3410,15 @@ impl AppView {
         }
         match std::fs::rename(&old_path, &new_path) {
             Ok(()) => {
+                // An open notebook follows its file, so its next Save writes the new name.
+                if notebook {
+                    for tab in &mut self.notebooks {
+                        if tab.path.as_ref() == Some(&old_path) {
+                            tab.path = Some(new_path.clone());
+                        }
+                    }
+                    self.notify_tab_bar(cx);
+                }
                 self.refresh_query_files(cx);
                 if let Some(index) = self
                     .query_files
@@ -3376,6 +3438,22 @@ impl AppView {
     pub(super) fn reveal_query(&mut self, index: usize) {
         if let Some(file) = self.query_files.get(index) {
             reveal_in_file_manager(&file.path);
+        }
+    }
+
+    /// The toolbar's Show in Folder: the selected query's file (the first of a multi-selection),
+    /// otherwise the current scope's folder.
+    pub(super) fn reveal_selected_query(&mut self, cx: &mut Context<'_, Self>) {
+        match self.selected_query_indices(cx).first() {
+            Some(&index) => self.reveal_query(index),
+            None => self.reveal_query_folder(cx),
+        }
+    }
+
+    /// Put a query file's full path on the clipboard.
+    pub(super) fn copy_query_path(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        if let Some(file) = self.query_files.get(index) {
+            cx.write_to_clipboard(ClipboardItem::new_string(file.path.display().to_string()));
         }
     }
 
@@ -3420,6 +3498,112 @@ fn query_in_scope(file: &QueryFileInfo, schema: Option<&str>) -> bool {
         Some(scope) => file.schema.is_none() || file.schema.as_deref() == Some(scope),
         None => file.schema.is_none(),
     }
+}
+
+/// One executed statement: its text, how long it took and what it returned.
+pub(super) type StatementOutcome = (String, std::time::Duration, Result<Vec<QueryResult>, Error>);
+
+/// Split a script into the statements one run sends, then apply the per-run statement limit.
+/// Returns the statements to run and how many were skipped by the limit (`limit == 0` means no
+/// limit).
+///
+/// The statements as sent: only comments the engine accepts (`//`, `--x` on MySQL and an
+/// unclosed `/*` are not), so what the editor shows commented out never runs. MySQL is cut by
+/// RustGrid's own scanner (it knows `DELIMITER` and routine bodies); other engines by their
+/// driver's.
+pub(super) fn split_for_run(
+    source: &str,
+    connection: &Arc<dyn Connection>,
+    mysql: bool,
+    limit: usize,
+) -> (Vec<String>, usize) {
+    let mut statements: Vec<String> = if mysql {
+        sql_lex::split_script(source, true)
+            .into_iter()
+            .map(|range| {
+                sql_lex::prepare_for_server(&source[range], true)
+                    .trim()
+                    .to_string()
+            })
+            .filter(|statement| sql_lex::has_code(statement, true))
+            .collect()
+    } else {
+        connection.split_statements(&sql_lex::prepare_for_server(source, false))
+    };
+    let skipped = apply_statement_limit(&mut statements, limit);
+    (statements, skipped)
+}
+
+/// The statement limit runs the first statements and skips the rest (the query tab shows a notice
+/// on its 信息 tab that links to the setting). Returns how many were dropped; `0` is no limit.
+fn apply_statement_limit(statements: &mut Vec<String>, limit: usize) -> usize {
+    if limit > 0 && statements.len() > limit {
+        let skipped = statements.len() - limit;
+        statements.truncate(limit);
+        skipped
+    } else {
+        0
+    }
+}
+
+/// Run `statements` one at a time: on the pinned `session` when it holds one (so `USE`/`SET`/
+/// `BEGIN` carry over), otherwise each on the pool through `execute_query_many`. Every database
+/// call runs on the Tokio `runtime`. Stops before the next statement once `cancel` is set, and
+/// after the first failure when `stop_on_error` is on.
+pub(super) async fn run_statements(
+    runtime: &Arc<Runtime>,
+    session: &mut super::runsql::ScriptSessionGuard,
+    connection: &Arc<dyn Connection>,
+    database: Option<&str>,
+    statements: impl IntoIterator<Item = String>,
+    cancel: &std::sync::atomic::AtomicBool,
+    stop_on_error: bool,
+) -> Vec<StatementOutcome> {
+    let mut outcomes = Vec::new();
+    for statement in statements {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let begun = std::time::Instant::now();
+        let result = if let Some(active) = session.take() {
+            let sql = statement.clone();
+            match runtime
+                .spawn(async move {
+                    let mut active = active;
+                    let result = active.execute_many(&sql).await;
+                    (result, active)
+                })
+                .await
+            {
+                Ok((result, returned)) => {
+                    session.restore(returned);
+                    result
+                }
+                Err(error) => Err(Error::other(error)),
+            }
+        } else {
+            let connection = connection.clone();
+            let database = database.map(str::to_owned);
+            let sql = statement.clone();
+            match runtime
+                .spawn(async move {
+                    connection
+                        .execute_query_many(database.as_deref(), &sql)
+                        .await
+                })
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(Error::other(error)),
+            }
+        };
+        let failed = result.is_err();
+        outcomes.push((statement, begun.elapsed(), result));
+        if failed && stop_on_error {
+            break;
+        }
+    }
+    outcomes
 }
 
 /// Split a group-query script with the target connection's own scanner. MySQL/MariaDB uses the
@@ -3513,8 +3697,48 @@ pub(super) fn scan_query_files(config: &ConfigStore) -> Vec<QueryFileInfo> {
             }
         }
     }
+    scan_notebook_files(config, &mut files);
     files.sort_by_key(|file| file.name.to_lowercase());
     files
+}
+
+/// Collect the notebooks filed under `notebooks/<connection_id>/` (see
+/// [`ConfigStore::notebook_dir`]); notebooks saved anywhere else are opened by path instead.
+fn scan_notebook_files(config: &ConfigStore, files: &mut Vec<QueryFileInfo>) {
+    let Ok(connections) = std::fs::read_dir(config.notebooks_dir()) else {
+        return;
+    };
+    for connection in connections.flatten() {
+        if !is_dir(&connection) {
+            continue;
+        }
+        let connection_id = connection.file_name().to_string_lossy().into_owned();
+        let Ok(entries) = std::fs::read_dir(connection.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !super::file_drop::has_notebook_extension(&path) {
+                continue;
+            }
+            let metadata = entry.metadata().ok();
+            files.push(QueryFileInfo {
+                name: path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                connection_id: connection_id.clone(),
+                group_id: None,
+                database: String::new(),
+                schema: None,
+                size: metadata.as_ref().map(|meta| meta.len()).unwrap_or(0),
+                created: metadata.as_ref().and_then(|meta| meta.created().ok()),
+                modified: metadata.and_then(|meta| meta.modified().ok()),
+                path,
+                notebook: true,
+            });
+        }
+    }
 }
 
 /// Whether a directory entry is itself a directory.
@@ -3554,6 +3778,7 @@ fn scan_query_dir(
             created: metadata.as_ref().and_then(|meta| meta.created().ok()),
             modified: metadata.and_then(|meta| meta.modified().ok()),
             path,
+            notebook: false,
         });
     }
 }
@@ -3597,6 +3822,12 @@ impl AppView {
                 .enumerate()
                 .map(|(index, tab)| (TabKey::Diagram(tab.id), TabTarget::Diagram(index))),
         );
+        present.extend(
+            self.notebooks
+                .iter()
+                .enumerate()
+                .map(|(index, tab)| (TabKey::Notebook(tab.id), TabTarget::Notebook(index))),
+        );
         let mut sequence = self.tab_sequence.borrow_mut();
         sequence.retain(|key| present.iter().any(|(present, _)| present == key));
         for (key, _) in &present {
@@ -3626,6 +3857,9 @@ impl AppView {
         if let Some(index) = self.active_diagram {
             return Some(TabTarget::Diagram(index));
         }
+        if let Some(index) = self.active_notebook {
+            return Some(TabTarget::Notebook(index));
+        }
         self.active_grid
             .filter(|&index| {
                 self.grids
@@ -3642,6 +3876,7 @@ impl AppView {
                 self.active_query = None;
                 self.active_design = None;
                 self.active_diagram = None;
+                self.active_notebook = None;
                 self.activate_grid(Some(index), cx);
             }
             Some(TabTarget::Design(index)) => {
@@ -3650,11 +3885,13 @@ impl AppView {
                 self.activate_design(Some(index), cx);
             }
             Some(TabTarget::Diagram(index)) => self.activate_diagram(index, cx),
+            Some(TabTarget::Notebook(index)) => self.activate_notebook(index, cx),
             None => {
                 self.active_query = None;
                 self.active_grid = None;
                 self.active_design = None;
                 self.active_diagram = None;
+                self.active_notebook = None;
                 // The Objects pane lists the items of the current section (tables, views,
                 // queries, backups, ...), so the section is kept.
                 cx.notify();
@@ -3725,4 +3962,58 @@ fn statement_at(
         .or(ranges.first())
         .map(|range| text[range.clone()].to_string())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_statement_limit;
+
+    #[test]
+    fn notebooks_in_the_notebooks_folder_join_the_query_list() {
+        use super::scan_query_files;
+        use rustgrid_config::ConfigStore;
+
+        let root =
+            std::env::temp_dir().join(format!("rustgrid-query-scan-{}", crate::form::now_nanos()));
+        let config = ConfigStore::with_root(&root);
+        let query = config.query_file_path("conn-1", "shop", None, "orders");
+        std::fs::create_dir_all(query.parent().unwrap()).unwrap();
+        std::fs::write(&query, "SELECT 1").unwrap();
+        let dir = config.notebook_dir(Some("conn-1"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Report.ipynb"), "{}").unwrap();
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+
+        let files = scan_query_files(&config);
+        std::fs::remove_dir_all(&root).ok();
+        let names: Vec<(&str, bool)> = files
+            .iter()
+            .map(|file| (file.name.as_str(), file.notebook))
+            .collect();
+        assert_eq!(names, vec![("orders", false), ("Report", true)]);
+        let notebook = files.iter().find(|file| file.notebook).unwrap();
+        assert_eq!(notebook.connection_id, "conn-1");
+        assert!(notebook.database.is_empty());
+    }
+
+    fn statements(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("select {i}")).collect()
+    }
+
+    #[test]
+    fn statement_limit_keeps_the_first_statements() {
+        let mut list = statements(5);
+        assert_eq!(apply_statement_limit(&mut list, 2), 3);
+        assert_eq!(list, vec!["select 0", "select 1"]);
+    }
+
+    #[test]
+    fn statement_limit_zero_or_not_reached_keeps_everything() {
+        let mut list = statements(3);
+        assert_eq!(apply_statement_limit(&mut list, 0), 0);
+        assert_eq!(list.len(), 3);
+        assert_eq!(apply_statement_limit(&mut list, 3), 0);
+        assert_eq!(apply_statement_limit(&mut list, 10), 0);
+        assert_eq!(list.len(), 3);
+    }
 }

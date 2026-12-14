@@ -85,6 +85,13 @@ impl AppView {
         {
             return Some(index);
         }
+        if let Some(index) = self
+            .active_notebook
+            .and_then(|index| self.notebooks.get(index))
+            .and_then(|tab| tab.connection_index)
+        {
+            return Some(index);
+        }
         self.users_connection_index(cx)
     }
 
@@ -338,6 +345,8 @@ impl AppView {
         }
         self.active_query =
             active_query_id.and_then(|id| self.queries.iter().position(|tab| tab.id == id));
+        // Notebooks are files with possibly unsaved cells, so they are unbound rather than closed.
+        self.notebooks_connection_removed(index);
 
         if let Some(editing) = self.editing {
             match editing.cmp(&index) {
@@ -615,6 +624,9 @@ impl AppView {
             self.selected_user = None;
             self.info_user = Loadable::Idle;
         }
+
+        // Before the connection's grids go: a notebook's cells must forget the grid ids too.
+        self.release_connection_notebooks(index, cx);
 
         if let Some(connection) = connection {
             self.close_connection_grids(&connection, cx);
@@ -912,6 +924,7 @@ impl AppView {
                 self.active_query = None;
                 self.active_design = None;
                 self.active_diagram = None;
+                self.active_notebook = None;
             } else {
                 let existing = self.object_pane.as_ref().map(|pane| {
                     let pane = pane.read(cx);
@@ -937,6 +950,7 @@ impl AppView {
                 self.active_query = None;
                 self.active_design = None;
                 self.active_diagram = None;
+                self.active_notebook = None;
             }
         }
 
@@ -1023,6 +1037,7 @@ impl AppView {
         self.active_query = None;
         self.active_design = None;
         self.active_diagram = None;
+        self.active_notebook = None;
         cx.notify();
     }
 
@@ -1206,6 +1221,7 @@ impl AppView {
             self.active_query = None;
             self.active_design = None;
             self.active_diagram = None;
+            self.active_notebook = None;
             self.saved_query_selected = None;
             self.query_selection.clear();
             self.main_tab = MainTab::Backups;
@@ -1220,6 +1236,7 @@ impl AppView {
         self.active_query = None;
         self.active_design = None;
         self.active_diagram = None;
+        self.active_notebook = None;
         match category {
             Category::Tables => self.main_tab = MainTab::Tables,
             Category::Views => self.main_tab = MainTab::Views,
@@ -1399,6 +1416,7 @@ impl AppView {
         self.active_query = None;
         self.active_design = None;
         self.active_diagram = None;
+        self.active_notebook = None;
         cx.notify();
     }
 
@@ -2163,6 +2181,7 @@ impl AppView {
         self.active_query = None;
         self.active_design = None;
         self.active_diagram = None;
+        self.active_notebook = None;
         // The grid takes the keyboard focus, so arrows / Tab work right after a tab switch.
         self.grid_focus_pending = index.is_some();
         // The toolbar section follows the tab: Tables for a table, Views for a view.

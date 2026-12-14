@@ -21,6 +21,7 @@ const QUERIES_VERSION: u32 = 1;
 const QUERIES_FILE: &str = "queries.json";
 const QUERIES_DIR: &str = "queries";
 const DIAGRAMS_DIR: &str = "diagrams";
+const NOTEBOOKS_DIR: &str = "notebooks";
 const BACKUPS_VERSION: u32 = 1;
 const BACKUPS_FILE: &str = "backups.json";
 const TRANSFERS_VERSION: u32 = 1;
@@ -65,6 +66,13 @@ pub struct WorkspaceSession {
     /// The diagram that was shown, an index into `diagrams` (kept apart from `active`).
     #[serde(default)]
     pub active_diagram: Option<usize>,
+    /// The notebook tabs, in tab order.
+    #[serde(default)]
+    pub notebooks: Vec<SessionNotebook>,
+    /// The notebook that was shown, an index into `notebooks`. Kept apart from `active` (which
+    /// stays `None` then) so an older build still reads the file.
+    #[serde(default)]
+    pub active_notebook: Option<usize>,
 }
 
 /// One diagram tab of a [`WorkspaceSession`].
@@ -77,6 +85,24 @@ pub struct SessionDiagram {
     /// tab reloads from `path`. The undo history is not kept.
     #[serde(default)]
     pub unsaved_graphml: Option<String>,
+}
+
+/// One notebook tab of a [`WorkspaceSession`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionNotebook {
+    /// The `.ipynb` the tab is bound to; `None` for a notebook never saved.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub connection_id: Option<String>,
+    #[serde(default)]
+    pub database: Option<String>,
+    #[serde(default)]
+    pub schema: Option<String>,
+    /// The notebook's unsaved `.ipynb` text ("hot exit"); `None` when the file is current, so the
+    /// tab reloads from `path`.
+    #[serde(default)]
+    pub content: Option<String>,
 }
 
 /// A database of a [`WorkspaceSession`], by its connection's profile id and its name.
@@ -406,6 +432,12 @@ struct SettingsFile {
     /// The Design menu's Recent list, newest first. Older files have none.
     #[serde(default)]
     recent_diagrams: Vec<PathBuf>,
+    /// Write cell results into a saved `.ipynb` (off: the file carries no outputs).
+    #[serde(default = "default_true")]
+    notebook_save_outputs: bool,
+    /// The most rows a notebook cell keeps as its output (0: no limit).
+    #[serde(default = "default_notebook_output_rows")]
+    notebook_output_max_rows: u32,
     /// Version 11's 运行 keystroke. Read so an upgrade keeps it (folded into `shortcuts`), never
     /// written.
     #[serde(default, skip_serializing)]
@@ -486,6 +518,13 @@ fn default_max_statements() -> u32 {
     DEFAULT_MAX_STATEMENTS
 }
 
+/// The default number of rows a notebook cell keeps as its output (and writes to the `.ipynb`).
+pub const DEFAULT_NOTEBOOK_OUTPUT_ROWS: u32 = 100;
+
+fn default_notebook_output_rows() -> u32 {
+    DEFAULT_NOTEBOOK_OUTPUT_ROWS
+}
+
 #[derive(Debug, Clone)]
 pub struct AppSettings {
     pub theme: ThemeSetting,
@@ -559,6 +598,10 @@ pub struct AppSettings {
     pub update_source: UpdateSource,
     /// The most recently opened or saved diagram files, newest first (the Design menu's Recent).
     pub recent_diagrams: Vec<PathBuf>,
+    /// Write cell results into a saved notebook file (off: Jupyter's "clear outputs" on save).
+    pub notebook_save_outputs: bool,
+    /// The most rows a notebook cell keeps as its output (0: no limit).
+    pub notebook_output_max_rows: u32,
 }
 
 impl Default for AppSettings {
@@ -598,6 +641,8 @@ impl Default for AppSettings {
             stop_on_error: false,
             update_source: UpdateSource::default(),
             recent_diagrams: Vec::new(),
+            notebook_save_outputs: true,
+            notebook_output_max_rows: DEFAULT_NOTEBOOK_OUTPUT_ROWS,
         }
     }
 }
@@ -916,6 +961,19 @@ impl ConfigStore {
             .join(format!("{}.graphml", sanitize_component(name)))
     }
 
+    /// The root directory of notebooks: `<root>/notebooks/<connection_id>/<name>.ipynb`, where a
+    /// new notebook is offered to be saved. A notebook can be saved anywhere else too; this is only
+    /// the default location (and the one the Queries list scans).
+    pub fn notebooks_dir(&self) -> PathBuf {
+        self.root.join(NOTEBOOKS_DIR)
+    }
+
+    /// The default folder for a connection's notebooks (`notebooks/_unbound` without one).
+    pub fn notebook_dir(&self, connection_id: Option<&str>) -> PathBuf {
+        self.notebooks_dir()
+            .join(sanitize_component(connection_id.unwrap_or("_unbound")))
+    }
+
     /// The folder holding group queries, one subfolder per connection-tree group.
     pub fn group_queries_dir(&self) -> PathBuf {
         self.queries_dir().join("_groups")
@@ -1063,6 +1121,8 @@ impl ConfigStore {
             stop_on_error: file.stop_on_error,
             update_source: file.update_source,
             recent_diagrams: file.recent_diagrams,
+            notebook_save_outputs: file.notebook_save_outputs,
+            notebook_output_max_rows: file.notebook_output_max_rows,
         })
     }
 
@@ -1104,6 +1164,8 @@ impl ConfigStore {
             stop_on_error: settings.stop_on_error,
             update_source: settings.update_source,
             recent_diagrams: settings.recent_diagrams.clone(),
+            notebook_save_outputs: settings.notebook_save_outputs,
+            notebook_output_max_rows: settings.notebook_output_max_rows,
             run_shortcut: None,
             run_selected_shortcut: None,
         };
@@ -1454,6 +1516,14 @@ mod tests {
                 connection_id: "conn-1".to_string(),
                 database: "shop".to_string(),
             }),
+            notebooks: vec![SessionNotebook {
+                path: Some(PathBuf::from("/tmp/report.ipynb")),
+                connection_id: Some("conn-1".to_string()),
+                database: Some("shop".to_string()),
+                content: Some("{}".to_string()),
+                ..Default::default()
+            }],
+            active_notebook: Some(0),
             ..Default::default()
         };
         let json = serde_json::to_string(&SessionFile {
@@ -1466,6 +1536,13 @@ mod tests {
 
         let minimal: SessionFile = serde_json::from_str(r#"{ "version": 1 }"#).expect("minimal");
         assert_eq!(minimal.session, WorkspaceSession::default());
+
+        // A session written before notebooks existed still loads, with none.
+        let old: SessionFile =
+            serde_json::from_str(r#"{ "version": 1, "connections": ["conn-1"], "active": null }"#)
+                .expect("pre-notebook session");
+        assert!(old.session.notebooks.is_empty());
+        assert_eq!(old.session.active_notebook, None);
     }
 
     #[test]
@@ -1614,6 +1691,13 @@ mod tests {
         let json = serde_json::to_string(&saved).expect("serialize");
         assert!(!json.contains("run_shortcut"));
         assert!(json.contains(r#""query.run":["f9"]"#));
+    }
+
+    #[test]
+    fn notebook_settings_default_on_for_older_files() {
+        let file: SettingsFile = serde_json::from_str(r#"{ "version": 18 }"#).expect("parse");
+        assert!(file.notebook_save_outputs);
+        assert_eq!(file.notebook_output_max_rows, DEFAULT_NOTEBOOK_OUTPUT_ROWS);
     }
 
     #[test]

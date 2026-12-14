@@ -1064,21 +1064,21 @@ impl AppView {
             .child(label)
     }
 
-    fn query_connection_combo_element(&self) -> AnyElement {
+    pub(super) fn query_connection_combo_element(&self) -> AnyElement {
         match self.query_connection_combo.as_ref() {
             Some(combo) => combo.clone().into_any_element(),
             None => div().into_any_element(),
         }
     }
 
-    fn query_database_combo_element(&self) -> AnyElement {
+    pub(super) fn query_database_combo_element(&self) -> AnyElement {
         match self.query_database_combo.as_ref() {
             Some(combo) => combo.clone().into_any_element(),
             None => div().into_any_element(),
         }
     }
 
-    fn query_schema_combo_element(&self) -> AnyElement {
+    pub(super) fn query_schema_combo_element(&self) -> AnyElement {
         match self.query_schema_combo.as_ref() {
             Some(combo) => combo.clone().into_any_element(),
             None => div().into_any_element(),
@@ -1308,7 +1308,7 @@ impl AppView {
                 .overflow_hidden()
                 .text_color(rgb(theme.text))
                 .child(ui::leading_icon_badge(
-                    "icons/queries.svg",
+                    query_file_icon(file),
                     theme.icon_queries,
                     ui::DETAIL_BADGE_SIZE,
                 ))
@@ -1326,6 +1326,8 @@ impl AppView {
             selected,
             theme,
         )
+        // Where the query lives on disk.
+        .tooltip(ui::text_tooltip(file.path.display().to_string()))
         .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
             this.hit_query(&click_key, event.click_count(), event.modifiers(), cx);
             if this.click_opens(event.click_count(), event.modifiers()) {
@@ -1462,6 +1464,7 @@ impl AppView {
             theme,
             width,
         )
+        .tooltip(ui::text_tooltip(file.path.display().to_string()))
         .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
             this.hit_query(&click_key, event.click_count(), event.modifiers(), cx);
             if this.click_opens(event.click_count(), event.modifiers()) {
@@ -1485,7 +1488,7 @@ impl AppView {
             }),
         )
         .child(ui::leading_icon_badge(
-            "icons/queries.svg",
+            query_file_icon(file),
             theme.icon_queries,
             16.0,
         ))
@@ -1527,6 +1530,15 @@ impl AppView {
 const QUERY_TAG: &str = "SQL";
 
 /// A saved query's modified timestamp, or `--` when the filesystem did not report one.
+/// The row icon of a Queries list entry: a notebook's, or the saved query's.
+fn query_file_icon(file: &QueryFileInfo) -> &'static str {
+    if file.notebook {
+        super::tabs::NOTEBOOK_ICON
+    } else {
+        "icons/queries.svg"
+    }
+}
+
 fn query_modified_text(file: &QueryFileInfo) -> String {
     file.modified
         .map(format_file_time)

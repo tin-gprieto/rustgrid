@@ -29,7 +29,9 @@ use super::{
     GRID_STATUS_CONTEXT, GridDuplicateRow, GridEditValue, GridFind, GridFindNext, GridFindPrev,
     GridFirstCell, GridInsertRow, GridLastCell, GridNextCell, GridPageDown, GridPageUp,
     GridPrevCell, GridRefresh, GridRowEnd, GridRowStart, GridSelectPageDown, GridSelectPageUp,
-    MoveLinesDown, MoveLinesUp, NewQueryTab, NextTab, OBJECT_LIST_CONTEXT, ObjectDown, ObjectEnd,
+    MoveLinesDown, MoveLinesUp, NOTEBOOK_CONTEXT, NOTEBOOK_INPUT_CONTEXT, NOTEBOOK_VIEW_CONTEXT,
+    NewQueryTab, NextTab, NotebookLeaveEdit, NotebookRunAdvance, NotebookRunCell,
+    NotebookRunInsert, NotebookSave, NotebookSaveAs, OBJECT_LIST_CONTEXT, ObjectDown, ObjectEnd,
     ObjectFocusSearch, ObjectHome, ObjectLeft, ObjectOpen, ObjectPageDown, ObjectPageUp,
     ObjectRename, ObjectRight, ObjectSelectAll, ObjectUp, OpenTransferConfig, PAGE_CONTEXT,
     PasteBackupFile, PasteQueryFile, PrevTab, QUERY_EDITOR_CONTEXT, QUERY_LIST_CONTEXT,
@@ -49,18 +51,20 @@ pub(super) enum CommandGroup {
     ObjectList,
     TableGrid,
     QueryEditor,
+    Notebook,
     Designer,
     Diagram,
     Lists,
 }
 
 impl CommandGroup {
-    pub(super) const ALL: [CommandGroup; 8] = [
+    pub(super) const ALL: [CommandGroup; 9] = [
         CommandGroup::General,
         CommandGroup::ConnectionTree,
         CommandGroup::ObjectList,
         CommandGroup::TableGrid,
         CommandGroup::QueryEditor,
+        CommandGroup::Notebook,
         CommandGroup::Designer,
         CommandGroup::Diagram,
         CommandGroup::Lists,
@@ -74,6 +78,7 @@ impl CommandGroup {
             CommandGroup::ConnectionTree => "keymap.group.tree",
             CommandGroup::ObjectList => "keymap.group.objects",
             CommandGroup::QueryEditor => "keymap.group.query_editor",
+            CommandGroup::Notebook => "keymap.group.notebook",
             CommandGroup::Designer => "keymap.group.designer",
             CommandGroup::Diagram => "keymap.group.diagram",
             CommandGroup::Lists => "keymap.group.lists",
@@ -892,6 +897,64 @@ pub(super) const COMMANDS: &[Command] = &[
         "diagram.save",
         &["secondary-s"],
         DiagramSave
+    ),
+    // Notebook cells. The kit's text input binds Enter / Shift+Enter / Ctrl+Enter / Escape
+    // itself, so these live one level deeper (`Notebook > Input`) to outrank it.
+    nav_command!(
+        CommandGroup::Notebook,
+        NOTEBOOK_INPUT_CONTEXT,
+        "notebook.run_cell",
+        "notebook.run_cell",
+        &["secondary-enter"],
+        NotebookRunCell
+    ),
+    nav_command!(
+        CommandGroup::Notebook,
+        NOTEBOOK_INPUT_CONTEXT,
+        "notebook.run_advance",
+        "keymap.notebook.run_advance",
+        &["shift-enter"],
+        NotebookRunAdvance
+    ),
+    nav_command!(
+        CommandGroup::Notebook,
+        NOTEBOOK_INPUT_CONTEXT,
+        "notebook.run_insert",
+        "keymap.notebook.run_insert",
+        &["alt-enter"],
+        NotebookRunInsert
+    ),
+    nav_command!(
+        CommandGroup::Notebook,
+        NOTEBOOK_INPUT_CONTEXT,
+        "notebook.leave_edit",
+        "keymap.notebook.leave_edit",
+        &["escape"],
+        NotebookLeaveEdit
+    ),
+    nav_command!(
+        CommandGroup::Notebook,
+        NOTEBOOK_VIEW_CONTEXT,
+        "notebook.save",
+        "query.save",
+        &["secondary-s"],
+        NotebookSave
+    ),
+    nav_command!(
+        CommandGroup::Notebook,
+        NOTEBOOK_VIEW_CONTEXT,
+        "notebook.save_as",
+        "notebook.save_as",
+        &["secondary-shift-s"],
+        NotebookSaveAs
+    ),
+    nav_command!(
+        CommandGroup::Notebook,
+        NOTEBOOK_CONTEXT,
+        "notebook.show_completions",
+        "keymap.query.show_completions",
+        &["ctrl-space"],
+        ShowCompletions
     ),
 ];
 
