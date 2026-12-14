@@ -2472,6 +2472,9 @@ pub(super) const SIDEBAR_MAX_WIDTH: f32 = 560.0;
 pub(super) const INFO_DEFAULT_WIDTH: f32 = 230.0;
 pub(super) const INFO_MIN_WIDTH: f32 = 180.0;
 pub(super) const INFO_MAX_WIDTH: f32 = 640.0;
+/// The info pane's width while a diagram tab is shown: wide enough for a column's whole line
+/// (name, type, key flags and actions) in the property panel.
+pub(super) const DIAGRAM_PANEL_DEFAULT_WIDTH: f32 = 480.0;
 /// Width of a pane's drag-to-resize divider.
 pub(super) const PANE_DIVIDER_WIDTH: f32 = 5.0;
 /// Default and clamp heights of the query page's bottom result panel (the Navicat-style splitter
@@ -3163,6 +3166,16 @@ pub struct AppView {
     /// Whether the right-hand pane shows the selected row's edit form instead of the object
     /// details. Opened from the grid footer's 编辑表单 button (the two never show together).
     form_open: bool,
+    /// Whether the right-hand pane shows the shown diagram tab's property panel. The status-bar
+    /// toggle drives it while a diagram tab is shown (the details pane's own choice is untouched).
+    diagram_panel_open: bool,
+    /// Whether the right-hand pane was last laid out for a diagram tab. It keeps one width per
+    /// mode, so the wide diagram panel does not widen the details pane (and back).
+    pane_diagram_mode: bool,
+    info_width_normal: f32,
+    info_width_diagram: f32,
+    /// A width to give the right-hand pane as soon as it is visible (after a mode switch).
+    pane_resize_pending: Option<f32>,
     /// The remembered list layout per page (详细列表 / 平铺网格), keyed by a stable page id and
     /// persisted in settings so each page keeps its own choice.
     view_modes: BTreeMap<String, String>,
@@ -4119,6 +4132,11 @@ impl AppView {
             // settings, so it is restored here instead of being forced open on the Users tab.
             info_open: settings.show_info_pane,
             form_open: false,
+            diagram_panel_open: true,
+            pane_diagram_mode: false,
+            info_width_normal: INFO_DEFAULT_WIDTH,
+            info_width_diagram: DIAGRAM_PANEL_DEFAULT_WIDTH,
+            pane_resize_pending: None,
             view_modes: settings.view_modes.clone(),
             remembered_db_expansion,
             info_loaded_for: None,
@@ -4380,6 +4398,39 @@ impl AppView {
                 input.set_placeholder(t!("backup.object_search").to_string(), cx);
             });
         }
+    }
+
+    /// Whether the right-hand pane is shown: the diagram panel while a diagram tab is shown, the
+    /// details pane or the row form otherwise.
+    fn right_pane_open(&self) -> bool {
+        if self.active_diagram.is_some() {
+            self.diagram_panel_open
+        } else {
+            self.info_open || self.form_open
+        }
+    }
+
+    /// Give the right-hand pane the width it had the last time it served the mode now showing,
+    /// once it is visible. A tab switch between a diagram and anything else changes the mode.
+    fn apply_pane_width_mode(&mut self, cx: &mut Context<'_, Self>) {
+        let diagram_mode = self.active_diagram.is_some();
+        if diagram_mode == self.pane_diagram_mode {
+            return;
+        }
+        let current = self.info_pane.read(cx).width();
+        if current >= INFO_MIN_WIDTH {
+            if self.pane_diagram_mode {
+                self.info_width_diagram = current;
+            } else {
+                self.info_width_normal = current;
+            }
+        }
+        self.pane_diagram_mode = diagram_mode;
+        self.pane_resize_pending = Some(if diagram_mode {
+            self.info_width_diagram
+        } else {
+            self.info_width_normal
+        });
     }
 
     /// Show or hide the right-hand object-info pane and remember the choice, so the next launch
@@ -5129,6 +5180,7 @@ impl AppView {
         self.sidebar_open.hash(&mut hasher);
         self.info_open.hash(&mut hasher);
         self.form_open.hash(&mut hasher);
+        self.diagram_panel_open.hash(&mut hasher);
         self.sidebar_host
             .read(cx)
             .width()
@@ -5442,11 +5494,16 @@ impl AppView {
                     .gap_1()
                     .flex_none()
                     .child(self.pane_toggle(
-                        self.info_open,
+                        self.right_pane_open(),
                         "icons/panel-right.svg",
                         "pane-toggle-info",
                         cx.listener(|this, _event, _window, cx| {
-                            this.set_info_open(!this.info_open, cx);
+                            if this.active_diagram.is_some() {
+                                this.diagram_panel_open = !this.diagram_panel_open;
+                                cx.notify();
+                            } else {
+                                this.set_info_open(!this.info_open, cx);
+                            }
                         }),
                     )),
             );
@@ -5920,6 +5977,16 @@ impl Render for AppView {
                 state
             }
         };
+        self.apply_pane_width_mode(cx);
+        let right_pane_open = self.right_pane_open();
+        if right_pane_open && let Some(width) = self.pane_resize_pending.take() {
+            let panes = panes.clone();
+            window.defer(cx, move |window, cx| {
+                panes.update(cx, |state, cx| {
+                    state.resize_panel(2, px(width), window, cx);
+                });
+            });
+        }
         let body = div()
             .flex()
             .flex_1()
@@ -5940,7 +6007,7 @@ impl Render for AppView {
                     .child(resizable_panel().child(self.render_content(window, cx)))
                     .child(
                         resizable_panel()
-                            .visible(self.info_open || self.form_open)
+                            .visible(right_pane_open)
                             .size(px(self.info_pane.read(cx).width()))
                             .size_range(px(INFO_MIN_WIDTH)..px(INFO_MAX_WIDTH))
                             .fixed()

@@ -547,6 +547,9 @@ pub(super) struct InfoPane {
     /// The observed grid itself, for the form's save/cancel actions (the JSON view has no field
     /// inputs to read from).
     form_grid_entity: Option<WeakEntity<GridView>>,
+    /// The diagram tab whose property panel the pane hosts, with the observation that repaints
+    /// the pane when the diagram's selection or model changes.
+    diagram_view: Option<(u64, Subscription)>,
     /// The page row the form is showing, captured on every form render.
     form_row_index: Option<usize>,
     /// Whether the observed grid notified since the form last read its values. The pane also
@@ -605,6 +608,7 @@ impl InfoPane {
             _tree_subscription: tree_subscription,
             form_grid: None,
             form_grid_entity: None,
+            diagram_view: None,
             form_row_index: None,
             form_data_dirty: false,
             form: None,
@@ -634,12 +638,48 @@ impl InfoPane {
 
     /// The pane's body: the selected row's edit form while the grid footer's 编辑表单 button is on,
     /// the object's details otherwise.
+    /// Observe the diagram tab whose panel the pane shows (`None` when no diagram tab is shown),
+    /// so an edit or a new selection in the canvas repaints the pane.
+    fn sync_diagram_view(
+        &mut self,
+        view: Option<&(u64, Entity<super::diagram_view::DiagramView>)>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match (view, &self.diagram_view) {
+            (None, None) => {}
+            (None, Some(_)) => self.diagram_view = None,
+            (Some((id, _)), Some((current, _))) if id == current => {}
+            (Some((id, entity)), _) => {
+                let subscription = cx.observe(entity, |_, _, cx| cx.notify());
+                self.diagram_view = Some((*id, subscription));
+            }
+        }
+    }
+
     fn pane_body(
         &mut self,
         app_entity: &Entity<AppView>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> (AnyElement, bool) {
+        // A diagram tab hosts its property panel here: the pane is the same resizable,
+        // collapsible right-hand pane as everywhere else.
+        let diagram = {
+            let app = app_entity.read(cx);
+            app.active_diagram
+                .and_then(|index| app.diagrams.get(index))
+                .map(|tab| (tab.id, tab.view.clone()))
+        };
+        self.sync_diagram_view(diagram.as_ref(), cx);
+        if let Some((_, view)) = diagram {
+            self.sync_form_grid(None, cx);
+            self.form = None;
+            self.form_picker = None;
+            self.form_resize = None;
+            self.form_resize_scroll.stop();
+            let body = view.update(cx, |view, cx| view.render_panel(window, cx));
+            return (body, true);
+        }
         let (form_open, grid) = {
             let app = app_entity.read(cx);
             (app.form_open, app.form_grid(cx))

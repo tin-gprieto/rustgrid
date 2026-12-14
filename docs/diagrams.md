@@ -62,11 +62,16 @@ diagram.
 - **Delete** removes the selection. Tables go with their relationships; deleting more than one
   item asks for confirmation first.
 
-The **property panel** on the right edits the selected item:
+The **property panel** edits the selected item. It is the main window's right-hand pane (the one
+that shows object details elsewhere): drag its left edge to resize it, and collapse or show it
+with the status bar's right-pane button. A diagram tab remembers its own width (480 px at first,
+wide enough for a column on one line) apart from the details pane's.
 
-- **Table** — its name and its columns: name, a free-text type (the ▾ beside it offers common
-  types), Primary key and Not null, move up / down and remove, plus **Add Column**. **New
-  Relationship** joins one of this table's columns to a column of the referenced table.
+- **Table** — its name, then two tabs. **Columns**: one line per column with its name, a
+  free-text type (the ▾ beside it offers common types), PK and NN flags, move up / down and
+  remove, plus **Add Column**. **Relationships**: the relationships on the table (click one to
+  edit it, or delete it) and **New Relationship**, which joins one of this table's columns to a
+  column of the referenced table.
 - **Relationship** — its name, cardinality (1:1, 1:N, N:M), the columns on each side, and
   **Delete Relationship**.
 
@@ -97,7 +102,7 @@ part in relationships: they have no row handles and are not a drop target.
 The tables cannot be edited. Selecting a table opens the side panel with its columns, each with
 a check box that shows or hides the column in the table box (one undo step each; the choice is
 saved in the file, and a relationship on a hidden column attaches to the table's header). With
-nothing or something else selected there is no panel. **Add/Remove Tables** (enabled while the
+nothing selected the pane shows a hint. **Add/Remove Tables** (enabled while the
 source connection is open) reopens the wizard on the diagram's tables; **Delete** takes the
 selected tables (and notes) off the diagram.
 

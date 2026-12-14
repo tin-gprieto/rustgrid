@@ -11,8 +11,6 @@ use rustgrid_diagram::{
 use super::diagram_view::{DiagramView, table_title};
 use super::*;
 
-/// The panel's width.
-const PANEL_WIDTH: f32 = 300.0;
 /// The type suggestions of a column's type picker.
 const COMMON_TYPES: [&str; 14] = [
     "integer",
@@ -370,6 +368,14 @@ struct ColumnFields {
     types: Entity<ComboBox>,
 }
 
+/// The sub-tabs of a free diagram's table panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum PanelTab {
+    #[default]
+    Columns,
+    Relationships,
+}
+
 /// The panel's state: the field entities of the current selection and the typed text not yet
 /// committed.
 #[derive(Default)]
@@ -381,6 +387,8 @@ pub(super) struct DiagramPanel {
     /// Focus the table name field, or a note's text, on the next render (New Table / New Note,
     /// double-click on a table or a note).
     pub(super) focus_name: bool,
+    /// The table panel's sub-tab; kept while the selection moves.
+    tab: PanelTab,
     /// Typed text by field, committed on Enter/blur (or before any other edit).
     drafts: HashMap<PanelField, String>,
     /// The table's or the relationship's name.
@@ -620,9 +628,11 @@ impl DiagramView {
     /// Build the panel's fields for `key` (dropping the old ones).
     fn build_panel(&mut self, key: Option<PanelKey>, cx: &mut Context<'_, Self>) {
         let focus_name = self.panel.focus_name;
+        let tab = self.panel.tab;
         self.panel = DiagramPanel {
             key,
             focus_name,
+            tab,
             ..DiagramPanel::default()
         };
         match key {
@@ -922,17 +932,16 @@ impl DiagramView {
         }
     }
 
-    /// The right-docked property panel of a free diagram.
+    /// The property panel's content. The main window's info pane (the resizable, collapsible
+    /// right-hand pane) hosts it while a diagram tab is shown: a free diagram's table, relationship
+    /// or note, a database diagram's table, or a hint when nothing is selected.
     pub(super) fn render_panel(
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
-    ) -> Option<AnyElement> {
+    ) -> AnyElement {
         self.sync_panel(window, cx);
         let theme = self.theme();
-        if !self.diagram().is_editable() && self.panel.key.is_none() {
-            return None;
-        }
         let body = match self.panel.key {
             Some(PanelKey::Table { id, .. }) if !self.diagram().is_editable() => {
                 self.render_database_table_panel(id, cx)
@@ -945,24 +954,19 @@ impl DiagramView {
                 .child(t!("diagram.panel_empty").to_string())
                 .into_any_element(),
         };
-        Some(
-            div()
-                .id("diagram-panel")
-                .w(px(PANEL_WIDTH))
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .overflow_y_scroll()
-                .bg(rgb(theme.toolbar_bg))
-                .border_l_1()
-                .border_color(rgb(theme.border))
-                .text_size(px(12.0))
-                .text_color(rgb(theme.text))
-                .child(body)
-                .into_any_element(),
-        )
+        div()
+            .id("diagram-panel")
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .overflow_y_scroll()
+            .bg(rgb(theme.toolbar_bg))
+            .text_size(px(12.0))
+            .text_color(rgb(theme.text))
+            .child(body)
+            .into_any_element()
     }
 
     fn panel_label(&self, key: &str) -> Div {
@@ -1034,31 +1038,127 @@ impl DiagramView {
     }
 
     fn render_table_panel(&self, table: u64, cx: &mut Context<'_, Self>) -> AnyElement {
-        let theme = self.theme();
         let Some(model) = self.diagram().table(table) else {
             return div().into_any_element();
         };
+        let relations = self.table_relations(table);
         let mut body = div().flex().flex_col().gap_2();
         if let Some(name) = &self.panel.name {
             body = body
                 .child(self.panel_label("diagram.panel_table"))
                 .child(div().h(px(24.0)).child(name.clone()));
         }
-        body = body.child(self.panel_label("diagram.panel_columns"));
+        body = body.child(self.render_panel_tabs(model.columns.len(), relations.len(), cx));
+        match self.panel.tab {
+            PanelTab::Columns => body.child(self.render_columns_tab(table, model, cx)),
+            PanelTab::Relationships => {
+                body.child(self.render_relationships_tab(table, &relations, cx))
+            }
+        }
+        .into_any_element()
+    }
+
+    /// The ids of the relationships that start or end on `table`, in id order.
+    fn table_relations(&self, table: u64) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .diagram()
+            .relations
+            .iter()
+            .filter(|relation| relation.from.table == table || relation.to.table == table)
+            .map(|relation| relation.id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The Columns / Relationships tab strip under the table name.
+    fn render_panel_tabs(
+        &self,
+        columns: usize,
+        relations: usize,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let theme = self.theme();
+        let tab = |id: &'static str, label: String, kind: PanelTab| {
+            let active = self.panel.tab == kind;
+            div()
+                .id(id)
+                .px_3()
+                .h(px(28.0))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .border_b_2()
+                .border_color(if active {
+                    rgb(theme.brand)
+                } else {
+                    rgba(0x0000_0000)
+                })
+                .text_color(if active {
+                    rgb(theme.text)
+                } else {
+                    rgb(theme.text_muted)
+                })
+                .when(active, |tab| tab.font_weight(FontWeight::SEMIBOLD))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.panel.tab != kind {
+                        this.flush_panel_drafts(cx);
+                        this.panel.tab = kind;
+                        cx.notify();
+                    }
+                }))
+        };
+        div()
+            .flex()
+            .flex_row()
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(tab(
+                "diagram-panel-tab-columns",
+                format!("{} ({columns})", t!("diagram.panel_columns")),
+                PanelTab::Columns,
+            ))
+            .child(tab(
+                "diagram-panel-tab-relationships",
+                format!("{} ({relations})", t!("diagram.panel_relationships")),
+                PanelTab::Relationships,
+            ))
+    }
+
+    /// The Columns tab: one line per column (name, type, type list, PK, NN, move, remove).
+    fn render_columns_tab(
+        &self,
+        table: u64,
+        model: &DiagramTable,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let theme = self.theme();
         let count = self.panel.columns.len();
+        let mut body = div().flex().flex_col().gap_1();
         for (index, (fields, column)) in self.panel.columns.iter().zip(&model.columns).enumerate() {
-            let check = |id: &'static str, label: &str, checked: bool, edit: DiagramEdit| {
-                div()
-                    .id((id, index))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .cursor_pointer()
-                    .child(ui::checkbox_box(checked, theme))
-                    .child(t!(label).to_string())
-                    .on_click(cx.listener(move |this, _, _, cx| this.apply_edit(edit.clone(), cx)))
-            };
+            let check =
+                |id: &'static str, short: &str, full: &str, checked: bool, edit: DiagramEdit| {
+                    div()
+                        .id((id, index))
+                        .flex()
+                        .flex_none()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .cursor_pointer()
+                        .tooltip(ui::text_tooltip(t!(full).to_string()))
+                        .child(ui::checkbox_box(checked, theme))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(theme.text_muted))
+                                .child(t!(short).to_string()),
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.apply_edit(edit.clone(), cx)),
+                        )
+                };
             let action =
                 |id: &'static str, icon: &'static str, enabled: bool, edit: DiagramEdit| {
                     ui::icon_button(
@@ -1083,79 +1183,70 @@ impl DiagramView {
             body = body.child(
                 div()
                     .flex()
-                    .flex_col()
+                    .flex_row()
+                    .items_center()
                     .gap_1()
-                    .pb_2()
-                    .border_b_1()
-                    .border_color(rgb(theme.border))
+                    .h(px(26.0))
+                    .child(div().flex_1().min_w(px(80.0)).child(fields.name.clone()))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .gap_1()
-                            .h(px(24.0))
-                            .child(div().flex_1().min_w(px(0.0)).child(fields.name.clone()))
-                            .child(div().w(px(96.0)).child(fields.data_type.clone()))
-                            .child(div().w(px(28.0)).child(fields.types.clone())),
+                            .flex_none()
+                            .w(px(110.0))
+                            .child(fields.data_type.clone()),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_3()
-                            .child(check(
-                                "diagram-panel-pk",
-                                "diagram.panel_pk",
-                                column.primary_key,
-                                DiagramEdit::TogglePrimaryKey {
-                                    table,
-                                    column: index,
-                                },
-                            ))
-                            .child(check(
-                                "diagram-panel-nn",
-                                "diagram.panel_not_null",
-                                column.not_null,
-                                DiagramEdit::ToggleNotNull {
-                                    table,
-                                    column: index,
-                                },
-                            ))
-                            .child(div().flex_1())
-                            .child(action(
-                                "diagram-panel-up",
-                                "icons/arrow-up.svg",
-                                index > 0,
-                                DiagramEdit::MoveColumn {
-                                    table,
-                                    column: index,
-                                    up: true,
-                                },
-                            ))
-                            .child(action(
-                                "diagram-panel-down",
-                                "icons/arrow-down.svg",
-                                index + 1 < count,
-                                DiagramEdit::MoveColumn {
-                                    table,
-                                    column: index,
-                                    up: false,
-                                },
-                            ))
-                            .child(action(
-                                "diagram-panel-remove",
-                                "icons/delete_field.svg",
-                                true,
-                                DiagramEdit::RemoveColumn {
-                                    table,
-                                    column: index,
-                                },
-                            )),
-                    ),
+                    .child(div().flex_none().w(px(28.0)).child(fields.types.clone()))
+                    .child(check(
+                        "diagram-panel-pk",
+                        "diagram.panel_pk_short",
+                        "diagram.panel_pk",
+                        column.primary_key,
+                        DiagramEdit::TogglePrimaryKey {
+                            table,
+                            column: index,
+                        },
+                    ))
+                    .child(check(
+                        "diagram-panel-nn",
+                        "diagram.panel_nn_short",
+                        "diagram.panel_not_null",
+                        column.not_null,
+                        DiagramEdit::ToggleNotNull {
+                            table,
+                            column: index,
+                        },
+                    ))
+                    .child(action(
+                        "diagram-panel-up",
+                        "icons/arrow-up.svg",
+                        index > 0,
+                        DiagramEdit::MoveColumn {
+                            table,
+                            column: index,
+                            up: true,
+                        },
+                    ))
+                    .child(action(
+                        "diagram-panel-down",
+                        "icons/arrow-down.svg",
+                        index + 1 < count,
+                        DiagramEdit::MoveColumn {
+                            table,
+                            column: index,
+                            up: false,
+                        },
+                    ))
+                    .child(action(
+                        "diagram-panel-remove",
+                        "icons/delete_field.svg",
+                        true,
+                        DiagramEdit::RemoveColumn {
+                            table,
+                            column: index,
+                        },
+                    )),
             );
         }
-        body = body.child(ui::button(
+        body.child(div().mt_1().child(ui::button(
             "diagram-panel-add-column",
             t!("diagram.panel_add_column").to_string(),
             ButtonKind::Normal,
@@ -1163,7 +1254,81 @@ impl DiagramView {
             cx.listener(move |this, _, _, cx| {
                 this.apply_edit(DiagramEdit::AddColumn { table }, cx)
             }),
-        ));
+        )))
+        .into_any_element()
+    }
+
+    /// The Relationships tab: the relationships on this table (click one to edit it) and the
+    /// New Relationship form.
+    fn render_relationships_tab(
+        &self,
+        table: u64,
+        relations: &[u64],
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let theme = self.theme();
+        let diagram = self.diagram();
+        let mut body = div().flex().flex_col().gap_1();
+        if relations.is_empty() {
+            body = body.child(
+                div()
+                    .py_1()
+                    .text_color(rgb(theme.text_muted))
+                    .child(t!("diagram.panel_no_relationships").to_string()),
+            );
+        }
+        for (index, id) in relations.iter().enumerate() {
+            let Some(relation) = diagram.relations.iter().find(|r| r.id == *id) else {
+                continue;
+            };
+            let end = |endpoint: &Endpoint| {
+                let name = diagram
+                    .table(endpoint.table)
+                    .map(table_title)
+                    .unwrap_or_default();
+                format!("{name}.{}", endpoint.columns.join(", "))
+            };
+            let label = format!("{} → {}", end(&relation.from), end(&relation.to));
+            let id = *id;
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .h(px(26.0))
+                    .child(
+                        div()
+                            .id(("diagram-panel-relation", index))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .cursor_pointer()
+                            .tooltip(ui::text_tooltip(label.clone()))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| this.select_only(id, cx))),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme.text_muted))
+                            .child(cardinality_value(relation.cardinality)),
+                    )
+                    .child(ui::icon_button(
+                        format!("diagram-panel-relation-delete-{index}"),
+                        "icons/delete_field.svg",
+                        theme.text,
+                        20.0,
+                        20.0,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.apply_edit(DiagramEdit::DeleteRelation { relation: id }, cx)
+                        }),
+                    )),
+            );
+        }
 
         // New Relationship: this table's column references another table's column.
         let ready = !self.panel.pick_source.is_empty()

@@ -1050,6 +1050,13 @@ impl DiagramView {
         self.theme
     }
 
+    /// Select only `id` (a table, relationship or note), as a click on it does.
+    pub(super) fn select_only(&mut self, id: u64, cx: &mut Context<'_, Self>) {
+        self.flush_panel_drafts(cx);
+        self.selection = BTreeSet::from([id]);
+        cx.notify();
+    }
+
     pub(super) fn selection(&self) -> &BTreeSet<u64> {
         &self.selection
     }
@@ -1905,11 +1912,10 @@ impl DiagramView {
 }
 
 impl Render for DiagramView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         if let Some(app) = self.app.upgrade() {
             self.theme = app.read(cx).theme;
         }
-        let panel = self.render_panel(window, cx);
         let source_ready = self.source_ready;
         let theme = self.theme;
         let input = PaintInput {
@@ -2032,15 +2038,7 @@ impl Render for DiagramView {
             .min_h(px(0.0))
             .child(self.render_toolbar(source_ready, cx))
             .children(self.render_banner(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .child(host)
-                    .children(panel),
-            );
+            .child(div().flex().flex_row().flex_1().min_h(px(0.0)).child(host));
         // A drag listens at the window level (capture phase), so it keeps following the pointer
         // outside the canvas and never misses the release — the grid fill handle's pattern.
         if self.drag.is_some() {
