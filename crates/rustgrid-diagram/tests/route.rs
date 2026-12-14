@@ -367,3 +367,60 @@ fn same_column_self_reference_is_a_visible_loop() {
         }
     }
 }
+
+#[test]
+fn stacked_tables_are_joined_through_the_facing_top_and_bottom_sides() {
+    let options = RouteOptions::default();
+    let mut diagram = Diagram::new("d", Origin::Free);
+    diagram.tables = vec![table(1, 0.0, 0.0, 3), table(2, 20.0, 300.0, 3)];
+    diagram.relations = vec![relation(10, (2, "c1"), (1, "c0"))];
+    let sizes = sizes(&diagram, &options);
+    let routes = route_all(&diagram, &sizes, &options);
+    assert_valid(&diagram, &sizes, &routes, options.margin);
+    let route = &routes[&10];
+    // From the top of the lower table (id 2) to the bottom of the upper one (id 1).
+    let first = route[0];
+    let last = *route.last().unwrap();
+    assert!(
+        (first.y - 300.0).abs() < EPS,
+        "starts on the top side: {first:?}"
+    );
+    let upper_bottom = sizes[&1].height;
+    assert!(
+        (last.y - upper_bottom).abs() < EPS,
+        "ends on the bottom side: {last:?}"
+    );
+    // Both end segments run vertically.
+    assert!((route[0].x - route[1].x).abs() < EPS);
+    assert!((route[route.len() - 1].x - route[route.len() - 2].x).abs() < EPS);
+}
+
+#[test]
+fn ports_sharing_a_side_are_spread_along_it() {
+    let options = RouteOptions::default();
+    let mut diagram = Diagram::new("d", Origin::Free);
+    diagram.tables = vec![
+        table(1, 0.0, 0.0, 3),
+        table(2, 0.0, 300.0, 3),
+        table(3, 300.0, 300.0, 3),
+    ];
+    diagram.relations = vec![
+        relation(10, (2, "c1"), (1, "c0")),
+        relation(11, (3, "c1"), (1, "c0")),
+    ];
+    let sizes = sizes(&diagram, &options);
+    let routes = route_all(&diagram, &sizes, &options);
+    assert_valid(&diagram, &sizes, &routes, options.margin);
+    let a = *routes[&10].last().unwrap();
+    let b = *routes[&11].last().unwrap();
+    assert!(
+        (a.x - b.x).abs() > 1.0,
+        "ports must not coincide: {a:?} {b:?}"
+    );
+    for port in [a, b] {
+        assert!(
+            port.x > 0.0 && port.x < sizes[&1].width,
+            "inside the side: {port:?}"
+        );
+    }
+}

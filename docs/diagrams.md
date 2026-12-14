@@ -43,7 +43,9 @@ tabs are restored at the next start, unsaved changes included.
 | Ctrl/Cmd + wheel | Zooms around the pointer (10%–400%) |
 
 Below 40% zoom only the table names are drawn. **Auto-layout** arranges the tables in layers by
-their relationships, and every edge is routed around the boxes. **Fit to View** shows the whole
+their relationships, and every edge is routed around the boxes. Side-by-side tables are joined from the side of the
+column's row; tables stacked above one another through the bottom of the upper box and the top of
+the lower one, with several edges on one side spread along it. **Fit to View** shows the whole
 diagram.
 
 ### Editing a free diagram

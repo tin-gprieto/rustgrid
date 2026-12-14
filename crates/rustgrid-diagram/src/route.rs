@@ -1,7 +1,8 @@
 //! Orthogonal, obstacle-avoiding edge routing (R14).
 //!
 //! Every relationship leaves the side of its FK column's row and enters the side of the
-//! referenced column's row. The route steps straight out of each box by `margin` (the "stub"),
+//! referenced column's row; boxes stacked above one another are joined through the bottom of the
+//! upper box and the top of the lower one instead, the ports spread along that side. The route steps straight out of each box by `margin` (the "stub"),
 //! then an A* search over a sparse grid — the edges of the inflated boxes plus the stub
 //! coordinates — joins the two stubs, paying extra for every bend and for crossing or running
 //! along an earlier route. Segments that still lie on top of another route are moved apart
@@ -49,12 +50,22 @@ impl Default for RouteOptions {
 
 const EPS: f32 = 1e-3;
 
-/// A port: a point on a box's left or right side, and the side's outward direction.
+/// A port: a point on a box's side, and the side's outward direction.
 #[derive(Debug, Clone, Copy)]
 struct Port {
     point: Point,
-    /// `-1.0` on the left side, `1.0` on the right.
-    out: f32,
+    /// The table the port sits on.
+    table: u64,
+    /// The outward direction: `(-1, 0)` on the left side, `(1, 0)` on the right, `(0, -1)` on
+    /// the top and `(0, 1)` on the bottom.
+    dir: (f32, f32),
+}
+
+impl Port {
+    /// The search orientation of the stub: 0 for a left or right port, 1 for a top or bottom one.
+    fn axis(self) -> usize {
+        usize::from(self.dir.1 != 0.0)
+    }
 }
 
 fn size_of(sizes: &HashMap<u64, Size>, id: u64) -> Size {
@@ -90,29 +101,58 @@ fn ports(
     );
     let (from_left, from_right) = (from.pos.x, from.pos.x + from_size.width);
     let (to_left, to_right) = (to.pos.x, to.pos.x + to_size.width);
-    let (from_out, to_out) = if from.id == to.id || (from_left < to_right && to_left < from_right) {
-        (1.0, 1.0)
-    } else if to_left + to_right > from_left + from_right {
-        (1.0, -1.0)
-    } else {
-        (-1.0, 1.0)
+    let (from_top, from_bottom) = (from.pos.y, from.pos.y + from_size.height);
+    let (to_top, to_bottom) = (to.pos.y, to.pos.y + to_size.height);
+    // How far apart the boxes are on each axis; negative when they overlap on it.
+    let gap_x = from_left.max(to_left) - from_right.min(to_right);
+    let gap_y = from_top.max(to_top) - from_bottom.min(to_bottom);
+    let side = |table: &DiagramTable, size: Size, dir: (f32, f32), column: Option<&String>| {
+        let point = if dir.1 != 0.0 {
+            // Top or bottom: the middle of the side (the routing spreads shared sides).
+            Point {
+                x: table.pos.x + size.width / 2.0,
+                y: if dir.1 > 0.0 {
+                    table.pos.y + size.height
+                } else {
+                    table.pos.y
+                },
+            }
+        } else {
+            Point {
+                x: if dir.0 > 0.0 {
+                    table.pos.x + size.width
+                } else {
+                    table.pos.x
+                },
+                y: row_y(table, column, options),
+            }
+        };
+        Port {
+            point,
+            table: table.id,
+            dir,
+        }
     };
-    let port = |table: &DiagramTable, left: f32, right: f32, out: f32, column| Port {
-        point: Point {
-            x: if out > 0.0 { right } else { left },
-            y: row_y(table, column, options),
-        },
-        out,
+    let (from_dir, to_dir) = if from.id == to.id {
+        ((1.0, 0.0), (1.0, 0.0))
+    } else if gap_y > 0.0 && gap_y > gap_x {
+        // Stacked: join the facing top and bottom sides.
+        if to_top > from_top {
+            ((0.0, 1.0), (0.0, -1.0))
+        } else {
+            ((0.0, -1.0), (0.0, 1.0))
+        }
+    } else if gap_x <= 0.0 {
+        // Overlapping in both directions: both leave by the right side.
+        ((1.0, 0.0), (1.0, 0.0))
+    } else if to_left + to_right > from_left + from_right {
+        ((1.0, 0.0), (-1.0, 0.0))
+    } else {
+        ((-1.0, 0.0), (1.0, 0.0))
     };
     Some((
-        port(
-            from,
-            from_left,
-            from_right,
-            from_out,
-            relation.from.columns.first(),
-        ),
-        port(to, to_left, to_right, to_out, relation.to.columns.first()),
+        side(from, from_size, from_dir, relation.from.columns.first()),
+        side(to, to_size, to_dir, relation.to.columns.first()),
     ))
 }
 
@@ -153,7 +193,7 @@ fn self_loop(
     } else {
         -options.row_height
     };
-    let x = p.x + from.out * options.margin;
+    let x = p.x + from.dir.0 * options.margin;
     Some(vec![
         p,
         Point { x, y: p.y },
@@ -197,16 +237,18 @@ pub fn route_all(diagram: &Diagram, sizes: &HashMap<u64, Size>, options: &RouteO
     let mut relations: Vec<&Relation> = diagram.relations.iter().collect();
     relations.sort_by_key(|relation| relation.id);
     let stub = |port: Port| Point {
-        x: port.point.x + port.out * margin,
-        y: port.point.y,
+        x: port.point.x + port.dir.0 * margin,
+        y: port.point.y + port.dir.1 * margin,
     };
-    let jobs: Vec<(&Relation, Port, Port)> = relations
+    let mut jobs: Vec<(&Relation, Port, Port)> = relations
         .into_iter()
         .filter_map(|relation| {
             let (from, to) = ports(diagram, sizes, options, relation)?;
             Some((relation, from, to))
         })
         .collect();
+
+    spread_vertical_ports(diagram, sizes, &mut jobs);
 
     let mut xs = Vec::with_capacity(obstacles.len() * 2 + jobs.len() * 2);
     let mut ys = Vec::with_capacity(xs.capacity());
@@ -233,7 +275,9 @@ pub fn route_all(diagram: &Diagram, sizes: &HashMap<u64, Size>, options: &RouteO
         let path = grid
             .node_at(start)
             .zip(grid.node_at(goal))
-            .and_then(|(start, goal)| search.find(&grid, start, goal, options));
+            .and_then(|(start, goal)| {
+                search.find(&grid, start, goal, (from.axis(), to.axis()), options)
+            });
         let points = match path {
             Some(path) => {
                 grid.mark_used(&path);
@@ -259,6 +303,44 @@ pub fn route_all(diagram: &Diagram, sizes: &HashMap<u64, Size>, options: &RouteO
         .into_iter()
         .map(|(id, _, _, points)| (id, points))
         .collect()
+}
+
+/// Spreads the ports that share a top or bottom side evenly along it, ordered by where the other
+/// end lies so the routes do not cross needlessly. A side with one port keeps the middle.
+fn spread_vertical_ports(
+    diagram: &Diagram,
+    sizes: &HashMap<u64, Size>,
+    jobs: &mut [(&Relation, Port, Port)],
+) {
+    // (table, bottom side) -> (job, end, x of the other end)
+    let mut groups: HashMap<(u64, bool), Vec<(usize, usize, f32)>> = HashMap::new();
+    for (index, (_, from, to)) in jobs.iter().enumerate() {
+        for (end, port, other) in [(0, from, to), (1, to, from)] {
+            if port.dir.1 != 0.0 {
+                groups
+                    .entry((port.table, port.dir.1 > 0.0))
+                    .or_default()
+                    .push((index, end, other.point.x));
+            }
+        }
+    }
+    for ((table, _), mut ports) in groups {
+        let Some(table) = diagram.table(table) else {
+            continue;
+        };
+        let width = size_of(sizes, table.id).width;
+        ports.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+        let count = ports.len() as f32;
+        for (rank, (index, end, _)) in ports.into_iter().enumerate() {
+            let x = table.pos.x + width * (rank as f32 + 1.0) / (count + 1.0);
+            let port = if end == 0 {
+                &mut jobs[index].1
+            } else {
+                &mut jobs[index].2
+            };
+            port.point.x = x;
+        }
+    }
 }
 
 /// Drops repeated points and the middle point of three collinear ones.
@@ -421,13 +503,14 @@ impl Search {
         }
     }
 
-    /// The grid nodes from `start` to `goal`. Both stubs leave their box horizontally, so the
-    /// search starts and must end in the horizontal orientation.
+    /// The grid nodes from `start` to `goal`. A stub leaves its box along its port's axis, so the
+    /// search starts in `axes.0` and must end in `axes.1` (0 horizontal, 1 vertical).
     fn find(
         &mut self,
         grid: &Grid,
         start: usize,
         goal: usize,
+        axes: (usize, usize),
         options: &RouteOptions,
     ) -> Option<Vec<usize>> {
         self.stamp += 1;
@@ -439,8 +522,8 @@ impl Search {
             let p = grid.point(node);
             (p.x - target.x).abs() + (p.y - target.y).abs()
         };
-        let start_state = (start * 2) as u32;
-        let goal_state = (goal * 2) as u32;
+        let start_state = (start * 2 + axes.0) as u32;
+        let goal_state = (goal * 2 + axes.1) as u32;
         self.g[start_state as usize] = 0.0;
         self.seen[start_state as usize] = self.stamp;
         self.parent[start_state as usize] = start_state;
